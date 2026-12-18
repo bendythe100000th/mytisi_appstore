@@ -1,35 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи — магазин приложений для Arch Linux (GTK3).
-Репозитории: pacman (установка через polkit/pkexec).
-AUR: собственный конвейер — поиск (RPC API) → рекурсивное разрешение
-зависимостей → сборка (makepkg от пользователя) → pkexec pacman -U."""
+"""Мытищи 1.2 — магазин приложений для Arch Linux (GTK3).
+Только официальные репозитории (pacman через polkit).
+Показываются только приложения (пакеты с .desktop-файлами), все категории."""
 
-import json
+import glob
 import os
 import re
 import shutil
 import subprocess
-import tarfile
-import tempfile
 import threading
-import urllib.parse
-import urllib.request
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib, Gdk, Pango
+from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-PACMAN = shutil.which("pacman")
+VERSION = "1.2"
 PKEXEC = shutil.which("pkexec")
 
-BUILD_ROOT = os.path.expanduser("~/.cache/mytishchi/builds")
-AUR_RPC_SEARCH = "https://aur.archlinux.org/rpc/?v=5&type=search&by=name&arg="
-AUR_RPC_INFO = "https://aur.archlinux.org/rpc/?v=5&type=info&arg[]="
-AUR_SNAPSHOT = "https://aur.archlinux.org/cgit/aur.git/snapshot/{}.tar.gz"
 RE_PERCENT = re.compile(r"(\d+)%")
-MAX_BUILD_DEPTH = 10
+DESKTOP_DIR = "/usr/share/applications"
+CAT_ALL = "Все приложения"
 
 
 # --------------------------------------------------------------------------- #
@@ -38,27 +30,21 @@ MAX_BUILD_DEPTH = 10
 class Package:
     def __init__(self, name, repo, version, description=""):
         self.name = name
-        self.repo = repo          # core / extra / multilib / aur / installed
+        self.repo = repo          # core / extra / multilib / installed
         self.version = version
         self.description = description
         self.installed = False
-
-    @property
-    def is_aur(self):
-        return self.repo.lower() == "aur"
-
-
-class AurError(Exception):
-    pass
+        self.category = "Прочее"
 
 
 # --------------------------------------------------------------------------- #
-#  Базовые запуски команд
+#  Запуск команд (LC_ALL=C — стабильный формат вывода независимо от локали)
 # --------------------------------------------------------------------------- #
-def run(cmd, timeout=3600, cwd=None):
+def run(cmd, timeout=3600):
+    env = dict(os.environ, LC_ALL="C")
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout, cwd=cwd)
+                           timeout=timeout, env=env)
         return p.returncode, p.stdout + p.stderr
     except FileNotFoundError:
         return 127, ""
@@ -66,12 +52,11 @@ def run(cmd, timeout=3600, cwd=None):
         return 124, ""
 
 
-def stream_run(cmd, on_output, cwd=None):
-    """Потоковое выполнение; шлёт проценты из вывода (-1 = идёт процесс)."""
+def stream_run(cmd, on_output):
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                bufsize=1, cwd=cwd)
+                                bufsize=1)
     except FileNotFoundError:
         on_output(1, "")
         return
@@ -84,21 +69,14 @@ def stream_run(cmd, on_output, cwd=None):
 
 
 # --------------------------------------------------------------------------- #
-#  pacman: репозитории и установленные пакеты
+#  pacman: данные о пакетах
 # --------------------------------------------------------------------------- #
-def list_installed():
-    pkgs = {}
-    for cmd in (["pacman", "-Qn"], ["pacman", "-Qm"]):
-        code, out = run(cmd)
-        if code == 0:
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0] not in pkgs:
-                    repo = "installed" if cmd[1] == "-Qn" else "aur"
-                    p = Package(parts[0], repo, parts[1])
-                    p.installed = True
-                    pkgs[parts[0]] = p
-    return pkgs
+def installed_names():
+    """Имена всех установленных пакетов — одним вызовом (быстрый фильтр)."""
+    code, out = run(["pacman", "-Qn"])
+    if code != 0:
+        return set()
+    return {line.split()[0] for line in out.splitlines() if line.split()}
 
 
 def repo_search(query):
@@ -122,168 +100,145 @@ def is_installed(name):
 
 
 def refresh_db():
-    run([PKEXEC, "pacman", "-Sy"])
+    if PKEXEC:
+        run([PKEXEC, "pacman", "-Sy"])
 
 
 # --------------------------------------------------------------------------- #
-#  AUR: поиск, PKGBUILD, сборка, зависимости
+#  Приложения: пакеты с .desktop-файлами
 # --------------------------------------------------------------------------- #
-def aur_search(query):
-    """Поиск через официальный RPC API AUR."""
-    url = AUR_RPC_SEARCH + urllib.parse.quote(query)
+DESKTOP_CAT_MAP = {
+    "Game": "Игры",
+    "Network": "Интернет",
+    "AudioVideo": "Мультимедиа",
+    "Audio": "Мультимедиа",
+    "Video": "Мультимедиа",
+    "Graphics": "Графика",
+    "Office": "Офис",
+    "Development": "Разработка",
+    "Science": "Наука и образование",
+    "Education": "Наука и образование",
+    "Utility": "Утилиты",
+    "Settings": "Настройки",
+    "System": "Система",
+}
+
+DESC_RULES = [
+    ("Игры", ("game", "игр", "аркад")),
+    ("Интернет", ("browser", "браузер", "mail", "почт", "irc", "chat",
+                  "torrent", "ftp", "messenger", "мессенджер", "web ")),
+    ("Мультимедиа", ("audio", "video", "music", "player", "медиа",
+                     "аудио", "видео", "музык", "плеер")),
+    ("Графика", ("graphics", "image editor", "photo", "рисов", "граф")),
+    ("Офис", ("office", "word", "spreadsheet", "pdf", "офис", "текстов")),
+    ("Разработка", ("ide", "programming", "development", "компилятор",
+                    "разработк", "отладчик")),
+    ("Наука и образование", ("science", "math", "educat", "наук",
+                             "матем", "обучен")),
+    ("Настройки", ("settings", "configuration", "configur", "настрой")),
+    ("Система", ("system monitor", "disk", "монитор", "системн")),
+    ("Утилиты", ("utility", "archive", "manager", "утилит", "архив")),
+]
+
+
+def category_from_desktop(path):
+    """Настоящая категория из desktop-файла установленного приложения."""
     try:
-        with urllib.request.urlopen(url, timeout=20) as r:
-            data = json.loads(r.read().decode())
-    except (OSError, ValueError):
-        return []
-    pkgs = []
-    for item in data.get("results", []):
-        pkgs.append(Package(item["Name"], "aur",
-                            item.get("Version", ""),
-                            item.get("Description", "")))
-    return pkgs
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Categories="):
+                    for cat in line.split("=", 1)[1].strip().split(";"):
+                        if cat in DESKTOP_CAT_MAP:
+                            return DESKTOP_CAT_MAP[cat]
+    except OSError:
+        pass
+    return None
 
 
-def aur_info(name):
-    """Метаданные пакета AUR через RPC API (type=info)."""
-    url = AUR_RPC_INFO + urllib.parse.quote(name)
-    try:
-        with urllib.request.urlopen(url, timeout=20) as r:
-            data = json.loads(r.read().decode())
-    except (OSError, ValueError):
-        return None
-    results = data.get("results", [])
-    if not results:
-        return None
-    item = results[0]
-    return Package(item["Name"], "aur", item.get("Version", ""),
-                   item.get("Description", ""))
+def guess_category(desc):
+    """Эвристика по описанию — для пакетов, которых ещё нет в системе."""
+    d = (desc or "").lower()
+    for cat, keys in DESC_RULES:
+        if any(k in d for k in keys):
+            return cat
+    return "Прочее"
 
 
-def aur_fetch(build_dir, name):
-    """Скачать snapshot с PKGBUILD и распаковать в build_dir."""
-    os.makedirs(BUILD_ROOT, exist_ok=True)
-    tmp = tempfile.mktemp(suffix=".tar.gz", dir=BUILD_ROOT)
-    try:
-        urllib.request.urlretrieve(AUR_SNAPSHOT.format(name), tmp)
-        with tarfile.open(tmp) as tf:
-            # filter='data' блокирует опасные пути в архиве (Python 3.12+)
-            try:
-                tf.extractall(BUILD_ROOT, filter="data")
-            except TypeError:
-                tf.extractall(BUILD_ROOT)
-    except Exception as e:            # noqa: BLE001 — ошибки сети/архива любые
-        return False, str(e)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    extracted = os.path.join(BUILD_ROOT, name)
-    if os.path.exists(build_dir):
-        shutil.rmtree(build_dir)
-    if not os.path.isdir(extracted):
-        return False, "в архиве не найдена папка пакета"
-    shutil.move(extracted, build_dir)
-    return True, ""
+def files_db_ready():
+    return run(["pacman", "-F", DESKTOP_DIR])[0] == 0
 
 
-def parse_srcinfo(build_dir):
-    """Зависимости и описание из .SRCINFO (генерирует сам makepkg)."""
-    code, out = run(["makepkg", "--printsrcinfo"], cwd=build_dir)
+def sync_files_db():
+    """Разово скачать базу файлов pacman (нужна для фильтра приложений)."""
+    if PKEXEC:
+        run([PKEXEC, "pacman", "-Fy"], timeout=1800)
+
+
+def repo_app_names():
+    """Имена пакетов репозиториев, содержащих .desktop-файлы (pacman -F).
+    None — база файлов не синхронизирована."""
+    code, out = run(["pacman", "-F", DESKTOP_DIR])
     if code != 0:
-        return "", set()
-    desc, deps = "", set()
+        return None
+    names = set()
     for line in out.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("pkgdesc = "):
-            desc = stripped.split("=", 1)[1].strip()
-        elif stripped.startswith(("depends = ", "makedepends = ",
-                                  "checkdepends = ")):
-            value = stripped.split("=", 1)[1].strip()
-            if value:
-                deps.add(value)
-    return desc, deps
+        if " is owned by " in line:
+            names.add(line.split(" is owned by ")[1].split()[0].split("/")[-1])
+        else:
+            tok = line.split()
+            if tok:
+                names.add(tok[0].split("/")[-1])
+    return names
 
 
-def missing_deps(deps):
-    """pacman -T возвращает код 127 и перечисляет недостающие пакеты."""
-    if not deps:
-        return []
-    code, out = run(["pacman", "-T"] + sorted(deps))
+def repo_app_packages():
+    """Все приложения репозиториев: pacman -Sl ∩ пакеты с desktop-файлами."""
+    allp = {}
+    code, out = run(["pacman", "-Sl"])
     if code == 0:
-        return []
-    return out.split()
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) >= 3:
+                desc = parts[3] if len(parts) > 3 else ""
+                p = Package(parts[1], parts[0], parts[2], desc)
+                p.category = guess_category(desc)
+                allp[parts[1]] = p
+    app_names = repo_app_names()
+    if app_names is None:
+        return list(allp.values()), False
+    have = installed_names()
+    for name, p in allp.items():
+        p.installed = name in have
+    return [p for n, p in allp.items() if n in app_names], True
 
 
-def dep_name(dep):
-    """'gtk3>=3.24' -> 'gtk3' — убирает ограничения версий."""
-    m = re.match(r"([^<>=]+)", dep.strip())
-    return m.group(1).strip() if m else dep.strip()
-
-
-def repo_has(name):
-    """Есть ли пакет в официальных репозиториях."""
-    return run(["pacman", "-Si", name])[0] == 0
-
-
-def find_built(build_dir):
-    """Самый свежий собранный файл пакета в директории сборки."""
-    if not os.path.isdir(build_dir):
-        return None
-    files = [f for f in os.listdir(build_dir)
-             if f.endswith(".pkg.tar.zst") or f.endswith(".pkg.tar.xz")]
-    if not files:
-        return None
-    files.sort(key=lambda f: os.path.getmtime(os.path.join(build_dir, f)),
-               reverse=True)
-    return os.path.join(build_dir, files[0])
-
-
-def collect_build_plan(root_names, max_depth=MAX_BUILD_DEPTH):
-    """Рекурсивно разрешает AUR-зависимости.
-
-    Обходит дерево зависимостей в глубину, для каждого AUR-пакета
-    скачивает PKGBUILD и читает его зависимости через makepkg.
-    Возвращает:
-      aur_order  — AUR-пакеты в порядке сборки (зависимости раньше);
-      repo_deps  — недостающие зависимости из репозиториев (с версиями),
-                   чтобы поставить их одной командой pkexec pacman -S.
-    """
-    aur_order = []
-    repo_deps = []
-    visited = set()
-
-    def visit(name, depth):
-        if depth > max_depth:
-            raise AurError(f"слишком глубокая цепочка зависимостей ({name})")
-        if name in visited:
-            return          # уже собран или обходится — пропускаем
-        visited.add(name)
-
-        build_dir = os.path.join(BUILD_ROOT, name)
-        ok, err = aur_fetch(build_dir, name)
-        if not ok:
-            raise AurError(f"PKGBUILD для {name}: {err}")
-
-        aur_pkg = aur_info(name)
-        if aur_pkg is None:
-            raise AurError(f"{name} не найден в AUR")
-        desc, deps = parse_srcinfo(build_dir)
-        if desc:
-            aur_pkg.description = desc
-
-        # pacman -T вернул только недостающее; разделяем: репо или AUR
-        for dep in missing_deps(deps):
-            dep_base = dep_name(dep)
-            if repo_has(dep_base):
-                repo_deps.append(dep)
-            else:
-                visit(dep_base, depth + 1)
-
-        aur_order.append(aur_pkg)   # post-order: после своих зависимостей
-
-    for name in root_names:
-        visit(name, 0)
-    return aur_order, sorted(set(repo_deps))
+def installed_app_packages():
+    """Установленные приложения: desktop-файлы → pacman -Qo → категории."""
+    pkgs = {}
+    code, out = run(["pacman", "-Qn"])
+    if code == 0:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                p = Package(parts[0], "installed", parts[1])
+                p.installed = True
+                pkgs[parts[0]] = p
+    files = sorted(glob.glob(os.path.join(DESKTOP_DIR, "*.desktop")))
+    if files:
+        code, out = run(["pacman", "-Qo"] + files)
+        if code == 0:
+            for line in out.splitlines():
+                if " is owned by " not in line:
+                    continue
+                path, owner = line.split(" is owned by ", 1)
+                name = owner.split()[0]
+                if name not in pkgs:
+                    continue
+                if pkgs[name].category == "Прочее":
+                    cat = category_from_desktop(path)
+                    if cat:
+                        pkgs[name].category = cat
+    return list(pkgs.values())
 
 
 # --------------------------------------------------------------------------- #
@@ -305,9 +260,9 @@ class IconProvider:
             elif self.theme.has_icon(name):
                 image.set_from_icon_name(name, size)
             else:
-                image.set_from_icon_name("package-x-generic-symbolic", size)
+                image.set_from_icon_name("application-x-executable-symbolic", size)
         else:
-            image.set_from_icon_name("package-x-generic-symbolic", size)
+            image.set_from_icon_name("application-x-executable-symbolic", size)
         self.cache[pkg.name] = image
         return image
 
@@ -344,23 +299,23 @@ class MytishchiWindow(Gtk.ApplicationWindow):
     SECTIONS = [
         ("Установленные", "applications-system-symbolic"),
         ("Репозитории", "system-software-symbolic"),
-        ("AUR", "application-x-addon-symbolic"),
     ]
 
     def __init__(self, app):
         super().__init__(application=app, title="Мытищи")
         self.set_default_size(1000, 660)
         self._op_running = False
+        self._query = ""
         self.icons = IconProvider()
 
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         header.set_title("Мытищи")
-        header.set_subtitle("Магазин приложений Arch Linux")
+        header.set_subtitle(f"Магазин приложений Arch Linux · v{VERSION}")
         self.set_titlebar(header)
 
         self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_placeholder_text("Поиск пакетов…")
+        self.search_entry.set_placeholder_text("Поиск приложений…")
         self.search_entry.connect("search-changed", self.on_search_changed)
         header.pack_start(self.search_entry)
 
@@ -372,7 +327,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
         btn_upgrade = Gtk.Button.new_from_icon_name("software-update-symbolic",
                                                     Gtk.IconSize.BUTTON)
-        btn_upgrade.set_tooltip_text("Обновить пакеты из репозиториев")
+        btn_upgrade.set_tooltip_text("Обновить все пакеты")
         btn_upgrade.connect("clicked", self.on_upgrade_all)
         header.pack_end(btn_upgrade)
 
@@ -399,10 +354,18 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self.listbox.add(row)
             page = self._make_list_page()
             self.views[title] = page
-            self.stack.add_named(page["outer"], title)   # ← виджет, не словарь
+            self.stack.add_named(page["outer"], title)
 
         self.listbox.connect("row-selected", self.on_section_selected)
         sidebar.pack_start(self.listbox, False, False, 0)
+
+        cat_label = Gtk.Label(label="Категория:", xalign=0)
+        cat_label.get_style_context().add_class("dim-label")
+        self.category_combo = Gtk.ComboBoxText()
+        self.cat_handler = self.category_combo.connect(
+            "changed", self.on_category_changed)
+        sidebar.pack_start(cat_label, False, False, 0)
+        sidebar.pack_start(self.category_combo, False, False, 0)
 
         self.status_label = Gtk.Label(label="Готово", xalign=0, wrap=True)
         self.status_label.get_style_context().add_class("dim-label")
@@ -427,9 +390,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         outer.pack_start(scroll, True, True, 0)
         slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.pack_start(slot, False, False, 0)
-        # outer — виджет, который пойдёт в Gtk.Stack
         return {"outer": outer, "list": listbox, "slot": slot,
-                "details": None, "pkgs": []}
+                "details": None, "all_pkgs": []}
 
     def _fill_list(self, page, pkgs):
         for child in page["list"].get_children():
@@ -457,7 +419,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             f"<b>{GLib.markup_escape_text(pkg.name)}</b>  "
             f"<span foreground='gray'>{GLib.markup_escape_text(pkg.version)}</span>")
         name_label.set_ellipsize(Pango.EllipsizeMode.END)
-        desc = Gtk.Label(label=pkg.description or "(без описания)", xalign=0)
+        desc = Gtk.Label(label=f"[{pkg.category}] {pkg.description}".strip()
+                         or "(без описания)", xalign=0)
         desc.set_ellipsize(Pango.EllipsizeMode.END)
         desc.get_style_context().add_class("dim-label")
         vbox.pack_start(name_label, False, False, 0)
@@ -477,30 +440,68 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         return row
 
     # --------------------------------------------------------------- #
+    #  Фильтрация: категория + поиск
+    # --------------------------------------------------------------- #
+    def _refresh_view(self, section):
+        page = self.views[section]
+        pkgs = page.get("all_pkgs", [])
+        q = self._query.lower()
+        cat = self.category_combo.get_active_text()
+        shown = [p for p in pkgs
+                 if (not cat or cat == CAT_ALL or p.category == cat)
+                 and (not q or q in p.name.lower()
+                      or q in (p.description or "").lower())]
+        self._fill_list(page, shown)
+
+        # пересобираем список категорий, сохраняя выбор
+        cats = [CAT_ALL] + sorted({p.category for p in pkgs if p.category})
+        current = self.category_combo.get_active_text()
+        self.category_combo.handler_block(self.cat_handler)
+        self.category_combo.remove_all()
+        for c in cats:
+            self.category_combo.append_text(c)
+        if current in cats:
+            self.category_combo.set_active(cats.index(current))
+        else:
+            self.category_combo.set_active(0)
+        self.category_combo.handler_unblock(self.cat_handler)
+
+        self.set_status(f"Показано: {len(shown)} из {len(pkgs)} приложений")
+
+    def on_category_changed(self, combo):
+        self._refresh_view(self.selected_section)
+
+    # --------------------------------------------------------------- #
     #  Загрузка разделов и поиск
     # --------------------------------------------------------------- #
     def load_installed(self):
-        pkgs = sorted(list_installed().values(), key=lambda p: p.name)
-        self._fill_list(self.views["Установленные"], pkgs)
-        self.set_status(f"Установлено пакетов: {len(pkgs)}")
+        threading.Thread(target=self._load_installed_thread,
+                         daemon=True).start()
+
+    def _load_installed_thread(self):
+        apps = installed_app_packages()
+        GLib.idle_add(self._after_load, "Установленные", apps)
 
     def load_section(self, section):
-        if section == "AUR":
-            self._fill_list(self.views["AUR"], [])
-            self.set_status("Введите запрос в поиске — результаты AUR появятся здесь")
-            return
-        results = {}
-        code, out = run(["pacman", "-Sl"])
-        if code == 0:
-            for line in out.splitlines()[:300]:
-                parts = line.split(None, 3)
-                if len(parts) >= 3:
-                    results[parts[1]] = Package(parts[1], parts[0], parts[2])
-        pkgs = sorted(results.values(), key=lambda p: p.name)
-        for pkg in pkgs:
-            pkg.installed = is_installed(pkg.name)
-        self._fill_list(self.views[section], pkgs)
-        self.set_status(f"Показано: {len(pkgs)}")
+        threading.Thread(target=self._load_repo_thread, daemon=True).start()
+
+    def _load_repo_thread(self):
+        self._stage("Проверяю базу файлов pacman…")
+        if not files_db_ready():
+            if PKEXEC:
+                self._stage("Скачиваю базу файлов (pacman -Fy), один раз…")
+                sync_files_db()
+        apps, have_files = repo_app_packages()
+        GLib.idle_add(self._after_load, "Репозитории", apps, have_files)
+
+    def _after_load(self, section, apps, have_files=True):
+        page = self.views[section]
+        page["all_pkgs"] = sorted(apps, key=lambda p: p.name)
+        self._refresh_view(section)
+        if not have_files:
+            self.set_status("База файлов недоступна — показаны все пакеты. "
+                            "Выполните pacman -Fy для фильтра приложений")
+        return False
 
     def on_section_selected(self, listbox, row):
         if row is None:
@@ -511,50 +512,57 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         if title == "Установленные":
             self.load_installed()
         else:
-            self.set_status(f"Загружаю {title}…")
-            threading.Thread(target=lambda: GLib.idle_add(
-                self.load_section, title), daemon=True).start()
+            self.load_section(title)
 
     def on_search_changed(self, entry):
-        query = entry.get_text().strip()
-        if len(query) < 2:
+        self._query = entry.get_text().strip()
+        if len(self._query) < 2:
+            if not self._query:
+                # поиск очищен — возвращаем полный список раздела
+                if self.selected_section == "Установленные":
+                    self.load_installed()
+                else:
+                    self.load_section(self.selected_section)
             return
-        threading.Thread(target=self._do_search, args=(query,),
-                         daemon=True).start()
+        threading.Thread(target=self._do_search,
+                         args=(self._query,), daemon=True).start()
 
     def _do_search(self, query):
         repo = repo_search(query)
-        aur = aur_search(query)
+        app_names = repo_app_names()
+        have = installed_names()
+        results = []
+        for name, p in repo.items():
+            p.installed = name in have
+            if app_names is None or name in app_names:
+                p.category = guess_category(p.description)
+                results.append(p)
+        results = sorted(results, key=lambda p: p.name)[:200]
 
         def apply():
-            repo_pkgs = sorted(repo.values(), key=lambda p: p.name)[:80]
-            aur_pkgs = sorted(aur, key=lambda p: p.name)[:50]
-            for pkg in repo_pkgs + aur_pkgs:
-                pkg.installed = is_installed(pkg.name)
-            self._fill_list(self.views["Репозитории"], repo_pkgs)
-            self._fill_list(self.views["AUR"], aur_pkgs)
-            if repo_pkgs:
-                self.stack.set_visible_child_name("Репозитории")
-            elif aur_pkgs:
-                self.stack.set_visible_child_name("AUR")
-            self.set_status(f"Найдено: {len(repo_pkgs)} в репозиториях, "
-                            f"{len(aur_pkgs)} в AUR («{query}»)")
+            page = self.views["Репозитории"]
+            page["all_pkgs"] = results
+            self.stack.set_visible_child_name("Репозитории")
+            self._refresh_view("Репозитории")
             return False
         GLib.idle_add(apply)
 
     def on_refresh_db(self, button):
+        if self._op_running:
+            return
         self.set_status("Обновляю базы пакетов…")
         threading.Thread(target=self._do_refresh_db, daemon=True).start()
 
     def _do_refresh_db(self):
         refresh_db()
-        GLib.idle_add(self.load_installed)
+        sync_files_db()
+        GLib.idle_add(lambda: (self.load_installed(), False)[1])
 
     def on_upgrade_all(self, button):
         if self._op_running:
             return
         self._op_running = True
-        self.set_status("Обновление пакетов из репозиториев…")
+        self.set_status("Обновление всех пакетов…")
         threading.Thread(target=self._do_upgrade, daemon=True).start()
 
     def _do_upgrade(self):
@@ -594,7 +602,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         subtitle = Gtk.Label(xalign=0)
         state = "установлен" if pkg.installed else "не установлен"
         subtitle.set_markup(
-            f"<span foreground='gray'>{pkg.repo} · {pkg.version} · {state}</span>")
+            f"<span foreground='gray'>{pkg.repo} · {pkg.version} · "
+            f"{pkg.category} · {state}</span>")
         title_box.pack_start(title, False, False, 0)
         title_box.pack_start(subtitle, False, False, 0)
         hbox.pack_start(title_box, True, True, 0)
@@ -604,15 +613,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         desc.set_text(pkg.description or "(описание недоступно)")
         desc.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         box.pack_start(desc, False, False, 0)
-
-        if pkg.is_aur and not pkg.installed:
-            note = Gtk.Label(xalign=0, wrap=True)
-            note.set_markup("<small><span foreground='orange'>"
-                            "AUR-пакет будет собран из PKGBUILD (makepkg), "
-                            "затем установлен через polkit. "
-                            "Зависимости разрешатся автоматически, "
-                            "в том числе из AUR.</span></small>")
-            box.pack_start(note, False, False, 0)
 
         btn = Gtk.Button()
         btn.set_label("Удалить" if pkg.installed else "Установить")
@@ -636,16 +636,11 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self.set_status(f"Удаление {pkg.name}…")
             threading.Thread(target=self._remove_stream, args=(pkg,),
                              daemon=True).start()
-        elif pkg.is_aur:
-            self.set_status(f"AUR {pkg.name}: разрешаю зависимости…")
-            threading.Thread(target=self._aur_pipeline, args=(pkg,),
-                             daemon=True).start()
         else:
             self.set_status(f"Установка {pkg.name}…")
             threading.Thread(target=self._install_stream, args=(pkg,),
                              daemon=True).start()
 
-    # --- репозитории: pkexec + потоковый прогресс ---------------------- #
     def _install_stream(self, pkg):
         stream_run([PKEXEC, "pacman", "-S", "--noconfirm", pkg.name],
                    self._stream_cb)
@@ -666,75 +661,15 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             return False
         GLib.idle_add(apply)
 
-    # --- AUR: поиск → разрешение зависимостей → сборка → pkexec -U ----- #
-    def _aur_pipeline(self, pkg):
-        """Схема: поиск (RPC) → рекурсивное разрешение зависимостей →
-        building (makepkg) → pkexec pacman -U готового пакета."""
-        try:
-            aur_order, repo_deps = collect_build_plan([pkg.name])
-        except AurError as e:
-            GLib.idle_add(self._after_operation, pkg, f"Ошибка: {e}")
-            return
-
-        if len(aur_order) > 1:
-            chain = " → ".join(p.name for p in aur_order)
-            self._stage(f"AUR: цепочка сборки: {chain}")
-
-        # 1. Недостающие зависимости из репозиториев — одной командой
-        if repo_deps:
-            self._stage(f"AUR: зависимости из репозиториев: "
-                        f"{', '.join(repo_deps)}")
-            code, out = run([PKEXEC, "pacman", "-S", "--noconfirm"] + repo_deps)
-            if code != 0:
-                tail = out.strip().splitlines()[-3:] if out else []
-                GLib.idle_add(self._after_operation, pkg,
-                              "Ошибка зависимостей: " + " | ".join(tail))
-                return
-
-        # 2. Building каждого AUR-пакета в порядке зависимостей
-        for aur_pkg in aur_order:
-            build_dir = os.path.join(BUILD_ROOT, aur_pkg.name)
-            path = find_built(build_dir)
-            if path is None:            # не собрали раньше — собираем
-                self._stage(f"AUR {aur_pkg.name}: сборка (makepkg)…")
-                stream_run(["makepkg", "-f", "--noconfirm"],
-                           self._stream_cb, cwd=build_dir)
-                path = find_built(build_dir)
-            if path is None:
-                GLib.idle_add(self._after_operation, pkg,
-                              f"Ошибка: makepkg не собрал {aur_pkg.name}")
-                return
-
-            # 3. Установка готового файла — сразу после сборки, чтобы
-            #    следующий пакет в цепочке увидел зависимость установленной
-            self._stage(f"AUR {aur_pkg.name}: установка "
-                        f"{os.path.basename(path)}…")
-            code, out = run([PKEXEC, "pacman", "-U", "--noconfirm", path])
-            if code != 0:
-                tail = out.strip().splitlines()[-3:] if out else []
-                GLib.idle_add(self._after_operation, pkg,
-                              f"Ошибка установки {aur_pkg.name}: "
-                              + " | ".join(tail))
-                return
-
-        GLib.idle_add(self._after_operation, pkg, "Установка")
-
-    def _stage(self, text):
-        GLib.idle_add(self.set_status, text)
-
-    # --- завершение операции ------------------------------------------- #
     def _after_operation(self, pkg, action):
         self._op_running = False
         self.set_progress(0.0, visible=False)
-        if action.startswith("Ошибка"):
-            self.set_status(f"{action} — пакет {pkg.name}")
+        ok = is_installed(pkg.name) if action.startswith("Установ") \
+            else not is_installed(pkg.name)
+        if ok:
+            self.set_status(f"{action} {pkg.name} завершена")
         else:
-            ok = is_installed(pkg.name) if action.startswith("Установ") \
-                else not is_installed(pkg.name)
-            if ok:
-                self.set_status(f"{action} {pkg.name} завершена")
-            else:
-                self.set_status(f"{action} {pkg.name}: ошибка, смотрите вывод")
+            self.set_status(f"{action} {pkg.name}: ошибка, смотрите вывод")
         self.icons.cache.pop(pkg.name, None)
         self.load_installed()
         if self.selected_section != "Установленные":
@@ -742,8 +677,11 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         return False
 
     # --------------------------------------------------------------- #
+    def _stage(self, text):
+        GLib.idle_add(self.set_status, text)
+
     def set_status(self, text):
-        self.status_label.set_text(text)
+        GLib.idle_add(self.status_label.set_text, text)
 
     def set_progress(self, fraction, visible=False, text=""):
         self.progressbar.set_visible(visible)
@@ -763,3 +701,4 @@ class MytishchiApp(Gtk.Application):
 
 if __name__ == "__main__":
     MytishchiApp().run(None)
+
