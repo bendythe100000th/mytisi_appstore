@@ -414,7 +414,7 @@ class IconProvider:
 class MytishchiWindow(Gtk.ApplicationWindow):
     SECTIONS = [
         ("Установленные", "applications-system-symbolic"),
-        ("Репозитории", "system-software-symbolic"),
+        ("Репозитории", "application-x-executable-symbolic"),
     ]
 
     def __init__(self, app):
