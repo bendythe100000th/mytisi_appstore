@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.2 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.1 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
-Показываются только приложения (пакеты с .desktop-файлами), все категории."""
+Приложения = пакеты с .desktop-файлами; категории; неблокирующее
+скачивание базы файлов pacman -Fy; живой прогресс-бар для всех операций."""
 
 import glob
 import os
@@ -16,10 +17,11 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.2"
+VERSION = "1.3.1"
 PKEXEC = shutil.which("pkexec")
 
 RE_PERCENT = re.compile(r"(\d+)%")
+RE_BREAK = re.compile(r"[\r\n]")
 DESKTOP_DIR = "/usr/share/applications"
 CAT_ALL = "Все приложения"
 
@@ -47,23 +49,45 @@ def run(cmd, timeout=3600):
                            timeout=timeout, env=env)
         return p.returncode, p.stdout + p.stderr
     except FileNotFoundError:
-        return 127, ""
+        return 128, ""
     except subprocess.TimeoutExpired:
         return 124, ""
 
 
 def stream_run(cmd, on_output):
+    """Потоковое выполнение.
+
+    pacman рисует прогресс-бар символом \\r (возврат каретки), а не \\n:
+    одна и та же строка перезаписывается много раз — 10%, 20%, 30%…
+    Построчное чтение получало бы все проценты одним куском в самом конце,
+    поэтому читаем чанками и режем по любому разделителю строки (\\r и \\n).
+    Каждый новый процент уходит в интерфейс сразу.
+    """
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                bufsize=1)
+                                bufsize=0)
     except FileNotFoundError:
         on_output(1, "")
         return
-    for line in proc.stdout:
-        m = RE_PERCENT.search(line)
+
+    def emit(part):
+        m = RE_PERCENT.search(part)
         if m:
             on_output(-1, int(m.group(1)))
+
+    buf = ""
+    while True:
+        chunk = proc.stdout.read(1024)
+        if not chunk:
+            break
+        parts = RE_BREAK.split(buf + chunk)
+        for part in parts[:-1]:
+            emit(part)
+        buf = parts[-1]
+    if buf:
+        emit(buf)
+
     proc.wait()
     on_output(proc.returncode, "")
 
@@ -72,7 +96,6 @@ def stream_run(cmd, on_output):
 #  pacman: данные о пакетах
 # --------------------------------------------------------------------------- #
 def installed_names():
-    """Имена всех установленных пакетов — одним вызовом (быстрый фильтр)."""
     code, out = run(["pacman", "-Qn"])
     if code != 0:
         return set()
@@ -142,7 +165,6 @@ DESC_RULES = [
 
 
 def category_from_desktop(path):
-    """Настоящая категория из desktop-файла установленного приложения."""
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -156,7 +178,6 @@ def category_from_desktop(path):
 
 
 def guess_category(desc):
-    """Эвристика по описанию — для пакетов, которых ещё нет в системе."""
     d = (desc or "").lower()
     for cat, keys in DESC_RULES:
         if any(k in d for k in keys):
@@ -168,15 +189,8 @@ def files_db_ready():
     return run(["pacman", "-F", DESKTOP_DIR])[0] == 0
 
 
-def sync_files_db():
-    """Разово скачать базу файлов pacman (нужна для фильтра приложений)."""
-    if PKEXEC:
-        run([PKEXEC, "pacman", "-Fy"], timeout=1800)
-
-
 def repo_app_names():
-    """Имена пакетов репозиториев, содержащих .desktop-файлы (pacman -F).
-    None — база файлов не синхронизирована."""
+    """Имена пакетов репозиториев с .desktop-файлами. None — база не готова."""
     code, out = run(["pacman", "-F", DESKTOP_DIR])
     if code != 0:
         return None
@@ -192,7 +206,7 @@ def repo_app_names():
 
 
 def repo_app_packages():
-    """Все приложения репозиториев: pacman -Sl ∩ пакеты с desktop-файлами."""
+    """Все приложения репозиториев. Второе значение — есть ли база файлов."""
     allp = {}
     code, out = run(["pacman", "-Sl"])
     if code == 0:
@@ -213,7 +227,6 @@ def repo_app_packages():
 
 
 def installed_app_packages():
-    """Установленные приложения: desktop-файлы → pacman -Qo → категории."""
     pkgs = {}
     code, out = run(["pacman", "-Qn"])
     if code == 0:
@@ -306,6 +319,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.set_default_size(1000, 660)
         self._op_running = False
         self._query = ""
+        self._files_db_syncing = False
         self.icons = IconProvider()
 
         header = Gtk.HeaderBar()
@@ -371,6 +385,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.status_label.get_style_context().add_class("dim-label")
         self.progressbar = Gtk.ProgressBar(show_text=True, text="")
         self.progressbar.set_no_show_all(True)
+        self.progressbar.set_visible(False)   # бар появляется только при работе
         sidebar.pack_end(self.progressbar, False, False, 0)
         sidebar.pack_end(self.status_label, False, False, 0)
 
@@ -453,7 +468,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                       or q in (p.description or "").lower())]
         self._fill_list(page, shown)
 
-        # пересобираем список категорий, сохраняя выбор
         cats = [CAT_ALL] + sorted({p.category for p in pkgs if p.category})
         current = self.category_combo.get_active_text()
         self.category_combo.handler_block(self.cat_handler)
@@ -480,27 +494,48 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _load_installed_thread(self):
         apps = installed_app_packages()
-        GLib.idle_add(self._after_load, "Установленные", apps)
+        GLib.idle_add(self._after_load, "Установленные", apps, True)
 
     def load_section(self, section):
         threading.Thread(target=self._load_repo_thread, daemon=True).start()
 
     def _load_repo_thread(self):
-        self._stage("Проверяю базу файлов pacman…")
-        if not files_db_ready():
-            if PKEXEC:
-                self._stage("Скачиваю базу файлов (pacman -Fy), один раз…")
-                sync_files_db()
+        # 1. Сразу показываем список; фильтр приложений применяем, только
+        #    если база файлов уже на месте. Никаких блокирующих ожиданий.
         apps, have_files = repo_app_packages()
         GLib.idle_add(self._after_load, "Репозитории", apps, have_files)
 
+        # 2. Если базы файлов нет — качаем её в фоне, не мешая работе.
+        if not have_files and PKEXEC and not self._files_db_syncing:
+            self._files_db_syncing = True
+            self._stage("Скачиваю базу файлов (pacman -Fy), интерфейс "
+                        "работает — фильтр приложений применится автоматически")
+            stream_run([PKEXEC, "pacman", "-Fy"], self._stream_cb)
+            self._files_db_syncing = False
+            if files_db_ready():
+                apps, have_files = repo_app_packages()
+                GLib.idle_add(self._after_load, "Репозитории",
+                              apps, have_files)
+            else:
+                GLib.idle_add(self._sync_failed)
+
+    def _sync_failed(self):
+        self.set_progress(0.0, visible=False)
+        self.set_status("Базу файлов скачать не удалось (нужен polkit-агент "
+                        "и доступ к репозиториям). Показаны все пакеты, "
+                        "повторите кнопку «Обновить базы»")
+        return False
+
     def _after_load(self, section, apps, have_files=True):
+        # не затираем свежие результаты поиска догрузкой полного списка
+        if section == "Репозитории" and self._query:
+            return False
         page = self.views[section]
         page["all_pkgs"] = sorted(apps, key=lambda p: p.name)
         self._refresh_view(section)
-        if not have_files:
+        if not have_files and not self._files_db_syncing:
             self.set_status("База файлов недоступна — показаны все пакеты. "
-                            "Выполните pacman -Fy для фильтра приложений")
+                            "Нажмите «Обновить базы» для pacman -Fy")
         return False
 
     def on_section_selected(self, listbox, row):
@@ -518,7 +553,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self._query = entry.get_text().strip()
         if len(self._query) < 2:
             if not self._query:
-                # поиск очищен — возвращаем полный список раздела
                 if self.selected_section == "Установленные":
                     self.load_installed()
                 else:
@@ -548,15 +582,26 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         GLib.idle_add(apply)
 
     def on_refresh_db(self, button):
-        if self._op_running:
+        if self._op_running or self._files_db_syncing:
             return
-        self.set_status("Обновляю базы пакетов…")
+        self._files_db_syncing = True
+        self.set_status("Обновляю базы пакетов (pacman -Sy, затем -Fy)…")
         threading.Thread(target=self._do_refresh_db, daemon=True).start()
 
     def _do_refresh_db(self):
         refresh_db()
-        sync_files_db()
-        GLib.idle_add(lambda: (self.load_installed(), False)[1])
+        stream_run([PKEXEC, "pacman", "-Fy"], self._stream_cb)
+        self._files_db_syncing = False
+        ok = files_db_ready()
+        if self.selected_section == "Установленные":
+            GLib.idle_add(self.load_installed)
+        else:
+            self._stage("Пересчитываю приложения…")
+            apps, have_files = repo_app_packages()
+            GLib.idle_add(self._after_load, self.selected_section,
+                          apps, have_files)
+        if not ok:
+            GLib.idle_add(self._sync_failed)
 
     def on_upgrade_all(self, button):
         if self._op_running:
@@ -701,4 +746,3 @@ class MytishchiApp(Gtk.Application):
 
 if __name__ == "__main__":
     MytishchiApp().run(None)
-
