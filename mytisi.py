@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.3 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.4 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
 Приложения = пакеты с .desktop-файлами; категории; неблокирующее
 скачивание базы файлов pacman -Fy; живой прогресс-бар; защита от
-зависших процессов; иконки без запуска subprocess в главном потоке."""
+зависших процессов; порционная отрисовка списка (интерфейс не замирает)."""
 
 import glob
 import os
@@ -19,7 +19,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 PKEXEC = shutil.which("pkexec")
 
 RE_PERCENT = re.compile(r"(\d+)%")
@@ -27,6 +27,8 @@ RE_BREAK = re.compile(r"[\r\n]")
 DESKTOP_DIR = "/usr/share/applications"
 CAT_ALL = "Все приложения"
 STREAM_IDLE_TIMEOUT = 90   # сек тишины процесса, после которых он считается зависшим
+MAX_SHOWN = 400            # сколько строк реально рисуем (остальное — через фильтры)
+BATCH_SIZE = 50            # строк за один проход главного цикла
 FALLBACK_ICON = "application-x-executable-symbolic"
 
 
@@ -290,7 +292,6 @@ def installed_app_packages():
                 cat, icon = desktop_info(path)
                 if pkgs[name].category == "Прочее" and cat:
                     pkgs[name].category = cat
-                # первый найденный desktop-файл задаёт иконку пакета
                 if pkgs[name].icon_name is None and icon:
                     pkgs[name].icon_name = icon
     return list(pkgs.values())
@@ -424,16 +425,32 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         slot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.pack_start(slot, False, False, 0)
         return {"outer": outer, "list": listbox, "slot": slot,
-                "details": None, "all_pkgs": []}
+                "details": None, "all_pkgs": [],
+                "pkgs": [], "gen": 0, "batch": 0, "total": 0}
 
-    def _fill_list(self, page, pkgs):
+    def _fill_list(self, page, pkgs, total=None):
+        """Очищает список и запускает порционную заливку строк.
+        total — полное число отфильтрованных пакетов (если рисуем не все)."""
+        page["gen"] += 1
+        gen = page["gen"]
         for child in page["list"].get_children():
             page["list"].remove(child)
         page["pkgs"] = pkgs
-        for pkg in pkgs:
-            page["list"].add(self._make_pkg_row(pkg))
+        page["total"] = len(pkgs) if total is None else total
+        page["batch"] = 0
         self._clear_details(page)
+        GLib.idle_add(self._fill_batch, page, gen)
+
+    def _fill_batch(self, page, gen):
+        if page["gen"] != gen:
+            return False   # список уже пересобрали — порция не нужна
+        start = page["batch"]
+        chunk = page["pkgs"][start:start + BATCH_SIZE]
+        for pkg in chunk:
+            page["list"].add(self._make_pkg_row(pkg))
+        page["batch"] = start + len(chunk)
         page["list"].show_all()
+        return page["batch"] < len(page["pkgs"])   # True — продолжим на следующем цикле
 
     def _clear_details(self, page):
         if page["details"] is not None:
@@ -480,11 +497,12 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         pkgs = page.get("all_pkgs", [])
         q = self._query.lower()
         cat = self.category_combo.get_active_text()
-        shown = [p for p in pkgs
-                 if (not cat or cat == CAT_ALL or p.category == cat)
-                 and (not q or q in p.name.lower()
-                      or q in (p.description or "").lower())]
-        self._fill_list(page, shown)
+        matched = [p for p in pkgs
+                   if (not cat or cat == CAT_ALL or p.category == cat)
+                   and (not q or q in p.name.lower()
+                        or q in (p.description or "").lower())]
+        shown = matched[:MAX_SHOWN]
+        self._fill_list(page, shown, total=len(matched))
 
         cats = [CAT_ALL] + sorted({p.category for p in pkgs if p.category})
         current = self.category_combo.get_active_text()
@@ -498,7 +516,11 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self.category_combo.set_active(0)
         self.category_combo.handler_unblock(self.cat_handler)
 
-        self.set_status(f"Показано: {len(shown)} из {len(pkgs)} приложений")
+        if len(matched) > MAX_SHOWN:
+            self.set_status(f"Показано: {MAX_SHOWN} из {len(matched)} "
+                            f"приложений (уточните поиск или категорию)")
+        else:
+            self.set_status(f"Показано: {len(matched)} из {len(pkgs)} приложений")
 
     def on_category_changed(self, combo):
         self._refresh_view(self.selected_section)
@@ -507,6 +529,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
     #  Загрузка разделов и поиск
     # --------------------------------------------------------------- #
     def load_installed(self):
+        self.set_status("Загружаю установленные…")
         threading.Thread(target=self._load_installed_thread,
                          daemon=True).start()
 
@@ -515,6 +538,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         GLib.idle_add(self._after_load, "Установленные", apps, True)
 
     def load_section(self, section):
+        self.set_status(f"Загружаю {section}…")
         threading.Thread(target=self._load_repo_thread, daemon=True).start()
 
     def _load_repo_thread(self):
@@ -588,7 +612,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             if app_names is None or name in app_names:
                 p.category = guess_category(p.description)
                 results.append(p)
-        results = sorted(results, key=lambda p: p.name)[:200]
+        results = sorted(results, key=lambda p: p.name)
 
         def apply():
             page = self.views["Репозитории"]
