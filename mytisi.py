@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.1 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.2 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
 Приложения = пакеты с .desktop-файлами; категории; неблокирующее
-скачивание базы файлов pacman -Fy; живой прогресс-бар для всех операций."""
+скачивание базы файлов pacman -Fy; живой прогресс-бар; защита от
+зависших процессов (select с таймаутом на чтение)."""
 
 import glob
 import os
 import re
+import select
 import shutil
 import subprocess
 import threading
@@ -17,13 +19,14 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 PKEXEC = shutil.which("pkexec")
 
 RE_PERCENT = re.compile(r"(\d+)%")
 RE_BREAK = re.compile(r"[\r\n]")
 DESKTOP_DIR = "/usr/share/applications"
 CAT_ALL = "Все приложения"
+STREAM_IDLE_TIMEOUT = 90   # сек тишины процесса, после которых он считается зависшим
 
 
 # --------------------------------------------------------------------------- #
@@ -42,7 +45,8 @@ class Package:
 # --------------------------------------------------------------------------- #
 #  Запуск команд (LC_ALL=C — стабильный формат вывода независимо от локали)
 # --------------------------------------------------------------------------- #
-def run(cmd, timeout=3600):
+def run(cmd, timeout=120):
+    """Быстрый синхронный запуск. Вызывать только из рабочих потоков!"""
     env = dict(os.environ, LC_ALL="C")
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
@@ -52,16 +56,18 @@ def run(cmd, timeout=3600):
         return 128, ""
     except subprocess.TimeoutExpired:
         return 124, ""
+    except OSError:
+        return 129, ""
 
 
-def stream_run(cmd, on_output):
-    """Потоковое выполнение.
+def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
+    """Потоковое выполнение с защитой от зависания.
 
-    pacman рисует прогресс-бар символом \\r (возврат каретки), а не \\n:
-    одна и та же строка перезаписывается много раз — 10%, 20%, 30%…
-    Построчное чтение получало бы все проценты одним куском в самом конце,
-    поэтому читаем чанками и режем по любому разделителю строки (\\r и \\n).
-    Каждый новый процент уходит в интерфейс сразу.
+    pacman рисует прогресс символом \\r, поэтому читаем чанками и режем
+    по любому разделителю строки. Чтение идёт через select с таймаутом:
+    если процесс молчит дольше idle_timeout секунд (например, pkexec
+    не может показать диалог без polkit-агента), процесс убивается,
+    а приложение продолжает работать и показывает ошибку.
     """
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -71,14 +77,23 @@ def stream_run(cmd, on_output):
         on_output(1, "")
         return
 
+    fd = proc.stdout
+
     def emit(part):
         m = RE_PERCENT.search(part)
         if m:
             on_output(-1, int(m.group(1)))
 
     buf = ""
+    timed_out = False
     while True:
-        chunk = proc.stdout.read(1024)
+        ready, _, _ = select.select([fd], [], [], idle_timeout)
+        if not ready:
+            # процесс жив, но молчит слишком долго — завис (нет агента,
+            # потеряна сеть и т.п.). Убиваем и выходим с кодом таймаута.
+            timed_out = True
+            break
+        chunk = fd.read(256)
         if not chunk:
             break
         parts = RE_BREAK.split(buf + chunk)
@@ -87,6 +102,12 @@ def stream_run(cmd, on_output):
         buf = parts[-1]
     if buf:
         emit(buf)
+
+    if timed_out:
+        proc.kill()
+        proc.wait()
+        on_output(124, "")
+        return
 
     proc.wait()
     on_output(proc.returncode, "")
@@ -124,7 +145,7 @@ def is_installed(name):
 
 def refresh_db():
     if PKEXEC:
-        run([PKEXEC, "pacman", "-Sy"])
+        run([PKEXEC, "pacman", "-Sy"], timeout=900)
 
 
 # --------------------------------------------------------------------------- #
@@ -385,7 +406,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.status_label.get_style_context().add_class("dim-label")
         self.progressbar = Gtk.ProgressBar(show_text=True, text="")
         self.progressbar.set_no_show_all(True)
-        self.progressbar.set_visible(False)   # бар появляется только при работе
+        self.progressbar.set_visible(False)
         sidebar.pack_end(self.progressbar, False, False, 0)
         sidebar.pack_end(self.status_label, False, False, 0)
 
@@ -701,6 +722,10 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             if code == -1:
                 self.set_progress(payload / 100.0, visible=True,
                                   text=f"{payload}%")
+            elif code == 124:
+                self.set_status("Операция прервана: процесс молчал слишком "
+                                "долго (проверьте polkit-агент и сеть)")
+                self.set_progress(0.0, visible=False)
             else:
                 self.set_progress(0.0, visible=False)
             return False
