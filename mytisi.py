@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.4 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.5 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
-Приложения = пакеты с .desktop-файлами; категории; неблокирующее
-скачивание базы файлов pacman -Fy; живой прогресс-бар; защита от
-зависших процессов; порционная отрисовка списка (интерфейс не замирает)."""
+Приложения = пакеты с .desktop-файлами; категории; порционная отрисовка
+списка; живой прогресс-бар через pty (pacman не прячет проценты);
+защита от зависших процессов; понятные ошибки pacman."""
 
+import fcntl
 import glob
 import os
+import pty
 import re
 import select
 import shutil
+import struct
 import subprocess
+import termios
 import threading
 
 import gi
@@ -19,7 +23,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 PKEXEC = shutil.which("pkexec")
 
 RE_PERCENT = re.compile(r"(\d+)%")
@@ -65,54 +69,80 @@ def run(cmd, timeout=120):
 
 
 def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
-    """Потоковое выполнение с защитой от зависания.
+    """Потоковое выполнение на псевдотерминале (pty).
 
-    pacman рисует прогресс символом \\r, поэтому читаем чанками и режем
-    по любому разделителю строки. Чтение идёт через select с таймаутом:
-    если процесс молчит дольше idle_timeout секунд (например, pkexec
-    не может показать диалог без polkit-агента), процесс убивается,
-    а приложение продолжает работать и показывает ошибку.
-    """
+    pacman прячет прогресс-бар, когда его вывод — не терминал: из-под pipe
+    он молчал всю загрузку баз, и таймаут тишины убивал его посреди
+    скачивания. pty заставляет pacman рисовать проценты как в терминале —
+    мы их читаем, бар живёт, а таймаут срабатывает только на настоящие
+    зависания (например, pkexec без polkit-агента). Последние строки
+    вывода передаются в on_output третьим аргументом."""
+    env = dict(os.environ, LC_ALL="C")
     try:
+        master, slave = pty.openpty()
+    except OSError:
+        master = slave = None
+
+    if master is not None:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", 24, 100, 0, 0))
+        except OSError:
+            pass
+        proc = subprocess.Popen(cmd, stdout=slave, stderr=slave,
+                                stdin=subprocess.DEVNULL, env=env)
+        os.close(slave)
+        fd = master
+    else:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                bufsize=0)
-    except FileNotFoundError:
-        on_output(1, "")
-        return
+                                stderr=subprocess.STDOUT, env=env)
+        fd = proc.stdout.fileno()
 
-    fd = proc.stdout
+    log = []
 
-    def emit(part):
-        m = RE_PERCENT.search(part)
+    def handle(raw):
+        text = raw.decode("utf-8", errors="replace")
+        log.append(text)
+        if len(log) > 400:
+            del log[:200]
+        m = RE_PERCENT.search(text)
         if m:
             on_output(-1, int(m.group(1)))
 
-    buf = ""
     timed_out = False
-    while True:
-        ready, _, _ = select.select([fd], [], [], idle_timeout)
-        if not ready:
-            timed_out = True
-            break
-        chunk = fd.read(256)
-        if not chunk:
-            break
-        parts = RE_BREAK.split(buf + chunk)
-        for part in parts[:-1]:
-            emit(part)
-        buf = parts[-1]
-    if buf:
-        emit(buf)
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], idle_timeout)
+            if not ready:
+                timed_out = True
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            handle(chunk)
+    finally:
+        if master is not None:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
+    text = "".join(log)[-4000:]
     if timed_out:
-        proc.kill()
-        proc.wait()
-        on_output(124, "")
-        return
-
-    proc.wait()
-    on_output(proc.returncode, "")
+        on_output(124, "", text)
+    else:
+        on_output(proc.returncode, "", text)
 
 
 # --------------------------------------------------------------------------- #
@@ -339,6 +369,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self._op_running = False
         self._query = ""
         self._files_db_syncing = False
+        self._last_op_error = ""
         self.icons = IconProvider()
 
         header = Gtk.HeaderBar()
@@ -450,7 +481,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             page["list"].add(self._make_pkg_row(pkg))
         page["batch"] = start + len(chunk)
         page["list"].show_all()
-        return page["batch"] < len(page["pkgs"])   # True — продолжим на следующем цикле
+        return page["batch"] < len(page["pkgs"])
 
     def _clear_details(self, page):
         if page["details"] is not None:
@@ -552,7 +583,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self._files_db_syncing = True
             self._stage("Скачиваю базу файлов (pacman -Fy), интерфейс "
                         "работает — фильтр приложений применится автоматически")
-            stream_run([PKEXEC, "pacman", "-Fy"], self._stream_cb)
+            stream_run([PKEXEC, "pacman", "--color=never", "-Fy"],
+                       self._stream_cb)
             self._files_db_syncing = False
             if files_db_ready():
                 apps, have_files = repo_app_packages()
@@ -563,9 +595,14 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _sync_failed(self):
         self.set_progress(0.0, visible=False)
-        self.set_status("Базу файлов скачать не удалось (нужен polkit-агент "
-                        "и доступ к репозиториям). Показаны все пакеты, "
-                        "повторите кнопку «Обновить базы»")
+        detail = ""
+        if self._last_op_error:
+            errs = [l.strip() for l in self._last_op_error.splitlines()
+                    if "error:" in l.lower()]
+            if errs:
+                detail = f" Pacman пишет: {' '.join(errs)[-200:]}"
+        self.set_status("Базу файлов скачать не удалось." + detail +
+                        " Проверьте сеть и повторите «Обновить базы»")
         return False
 
     def _after_load(self, section, apps, have_files=True):
@@ -631,7 +668,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _do_refresh_db(self):
         refresh_db()
-        stream_run([PKEXEC, "pacman", "-Fy"], self._stream_cb)
+        stream_run([PKEXEC, "pacman", "--color=never", "-Fy"], self._stream_cb)
         self._files_db_syncing = False
         ok = files_db_ready()
         if self.selected_section == "Установленные":
@@ -652,7 +689,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         threading.Thread(target=self._do_upgrade, daemon=True).start()
 
     def _do_upgrade(self):
-        stream_run([PKEXEC, "pacman", "-Syu", "--noconfirm"], self._stream_cb)
+        stream_run([PKEXEC, "pacman", "--color=never", "-Syu", "--noconfirm"],
+                   self._stream_cb)
         GLib.idle_add(self._after_upgrade)
 
     def _after_upgrade(self):
@@ -728,26 +766,31 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                              daemon=True).start()
 
     def _install_stream(self, pkg):
-        stream_run([PKEXEC, "pacman", "-S", "--noconfirm", pkg.name],
-                   self._stream_cb)
+        stream_run([PKEXEC, "pacman", "--color=never", "-S", "--noconfirm",
+                    pkg.name], self._stream_cb)
         GLib.idle_add(self._after_operation, pkg, "Установка")
 
     def _remove_stream(self, pkg):
-        stream_run([PKEXEC, "pacman", "-Rns", "--noconfirm", pkg.name],
-                   self._stream_cb)
+        stream_run([PKEXEC, "pacman", "--color=never", "-Rns", "--noconfirm",
+                    pkg.name], self._stream_cb)
         GLib.idle_add(self._after_operation, pkg, "Удаление")
 
-    def _stream_cb(self, code, payload):
+    def _stream_cb(self, code, payload, text=""):
         def apply():
             if code == -1:
                 self.set_progress(payload / 100.0, visible=True,
                                   text=f"{payload}%")
-            elif code == 124:
+                return False
+            self.set_progress(0.0, visible=False)
+            if code == 124:
                 self.set_status("Операция прервана: процесс молчал слишком "
                                 "долго (проверьте polkit-агент и сеть)")
-                self.set_progress(0.0, visible=False)
-            else:
-                self.set_progress(0.0, visible=False)
+            elif code != 0:
+                self._last_op_error = text
+                errs = [l.strip() for l in text.splitlines()
+                        if "error:" in l.lower() or "warning:" in l.lower()]
+                msg = " · ".join(errs)[-300:] if errs else text.strip()[-200:]
+                self.set_status(f"Ошибка pacman (код {code}): {msg}")
             return False
         GLib.idle_add(apply)
 
