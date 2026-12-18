@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.5 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.6 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
 Приложения = пакеты с .desktop-файлами; категории; порционная отрисовка
-списка; живой прогресс-бар через pty (pacman не прячет проценты);
-защита от зависших процессов; понятные ошибки pacman."""
+списка; живой прогресс-бар через pty; защита от зависших процессов;
+подробный журнал операций в /tmp/mytishchi.log."""
 
 import fcntl
 import glob
@@ -17,14 +17,16 @@ import struct
 import subprocess
 import termios
 import threading
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 PKEXEC = shutil.which("pkexec")
+PACMAN = shutil.which("pacman") or "/usr/bin/pacman"
 
 RE_PERCENT = re.compile(r"(\d+)%")
 RE_BREAK = re.compile(r"[\r\n]")
@@ -34,6 +36,17 @@ STREAM_IDLE_TIMEOUT = 90   # сек тишины процесса, после к
 MAX_SHOWN = 400            # сколько строк реально рисуем (остальное — через фильтры)
 BATCH_SIZE = 50            # строк за один проход главного цикла
 FALLBACK_ICON = "application-x-executable-symbolic"
+LOG_PATH = "/tmp/mytishchi.log"
+
+
+def log(*parts):
+    """Прикладной журнал — для диагностики проблем с pacman."""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("[%H:%M:%S] ")
+                    + " ".join(str(p) for p in parts) + "\n")
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -47,7 +60,7 @@ class Package:
         self.description = description
         self.installed = False
         self.category = "Прочее"
-        self.icon_name = None     # имя иконки из desktop-файла (или путь)
+        self.icon_name = None
 
 
 # --------------------------------------------------------------------------- #
@@ -59,12 +72,16 @@ def run(cmd, timeout=120):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout, env=env)
+        log("run", " ".join(cmd), "-> код", p.returncode)
         return p.returncode, p.stdout + p.stderr
     except FileNotFoundError:
+        log("run", " ".join(cmd), "-> файл не найден")
         return 128, ""
     except subprocess.TimeoutExpired:
+        log("run", " ".join(cmd), "-> таймаут", timeout)
         return 124, ""
-    except OSError:
+    except OSError as e:
+        log("run", " ".join(cmd), "-> OSError", e)
         return 129, ""
 
 
@@ -75,9 +92,10 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
     он молчал всю загрузку баз, и таймаут тишины убивал его посреди
     скачивания. pty заставляет pacman рисовать проценты как в терминале —
     мы их читаем, бар живёт, а таймаут срабатывает только на настоящие
-    зависания (например, pkexec без polkit-агента). Последние строки
-    вывода передаются в on_output третьим аргументом."""
+    зависания. Последние строки вывода уходят в on_output третьим аргументом
+    и записываются в журнал."""
     env = dict(os.environ, LC_ALL="C")
+    log("stream", " ".join(cmd))
     try:
         master, slave = pty.openpty()
     except OSError:
@@ -98,13 +116,13 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
                                 stderr=subprocess.STDOUT, env=env)
         fd = proc.stdout.fileno()
 
-    log = []
+    log_lines = []
 
     def handle(raw):
         text = raw.decode("utf-8", errors="replace")
-        log.append(text)
-        if len(log) > 400:
-            del log[:200]
+        log_lines.append(text)
+        if len(log_lines) > 400:
+            del log_lines[:200]
         m = RE_PERCENT.search(text)
         if m:
             on_output(-1, int(m.group(1)))
@@ -138,10 +156,12 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
             except Exception:
                 pass
 
-    text = "".join(log)[-4000:]
+    text = "".join(log_lines)[-4000:]
     if timed_out:
+        log("stream", " ".join(cmd), "-> ТАЙМАУТ ТИШИНЫ")
         on_output(124, "", text)
     else:
+        log("stream", " ".join(cmd), "-> код", proc.returncode)
         on_output(proc.returncode, "", text)
 
 
@@ -149,7 +169,7 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
 #  pacman: данные о пакетах
 # --------------------------------------------------------------------------- #
 def installed_names():
-    code, out = run(["pacman", "-Qn"])
+    code, out = run([PACMAN, "-Qn"])
     if code != 0:
         return set()
     return {line.split()[0] for line in out.splitlines() if line.split()}
@@ -157,7 +177,7 @@ def installed_names():
 
 def repo_search(query):
     results = {}
-    code, out = run(["pacman", "-Ss", query])
+    code, out = run([PACMAN, "-Ss", query])
     if code == 0:
         block = None
         for line in out.splitlines():
@@ -172,12 +192,13 @@ def repo_search(query):
 
 
 def is_installed(name):
-    return run(["pacman", "-Qi", name])[0] == 0
+    return run([PACMAN, "-Qi", name])[0] == 0
 
 
 def refresh_db():
     if PKEXEC:
-        run([PKEXEC, "pacman", "-Sy"], timeout=900)
+        return run([PKEXEC, PACMAN, "-Sy"], timeout=900)
+    return 128, ""
 
 
 # --------------------------------------------------------------------------- #
@@ -256,12 +277,12 @@ def guess_category(desc):
 
 
 def files_db_ready():
-    return run(["pacman", "-F", DESKTOP_DIR])[0] == 0
+    return run([PACMAN, "-F", DESKTOP_DIR])[0] == 0
 
 
 def repo_app_names():
     """Имена пакетов репозиториев с .desktop-файлами. None — база не готова."""
-    code, out = run(["pacman", "-F", DESKTOP_DIR])
+    code, out = run([PACMAN, "-F", DESKTOP_DIR])
     if code != 0:
         return None
     names = set()
@@ -278,7 +299,7 @@ def repo_app_names():
 def repo_app_packages():
     """Все приложения репозиториев. Второе значение — есть ли база файлов."""
     allp = {}
-    code, out = run(["pacman", "-Sl"])
+    code, out = run([PACMAN, "-Sl"])
     if code == 0:
         for line in out.splitlines():
             parts = line.split(None, 3)
@@ -300,7 +321,7 @@ def installed_app_packages():
     """Установленные приложения: категории и иконки — из desktop-файлов,
     одним проходом pacman -Qo, без запуска процессов на каждый пакет."""
     pkgs = {}
-    code, out = run(["pacman", "-Qn"])
+    code, out = run([PACMAN, "-Qn"])
     if code == 0:
         for line in out.splitlines():
             parts = line.split()
@@ -310,7 +331,7 @@ def installed_app_packages():
                 pkgs[parts[0]] = p
     files = sorted(glob.glob(os.path.join(DESKTOP_DIR, "*.desktop")))
     if files:
-        code, out = run(["pacman", "-Qo"] + files)
+        code, out = run([PACMAN, "-Qo"] + files)
         if code == 0:
             for line in out.splitlines():
                 if " is owned by " not in line:
@@ -460,8 +481,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                 "pkgs": [], "gen": 0, "batch": 0, "total": 0}
 
     def _fill_list(self, page, pkgs, total=None):
-        """Очищает список и запускает порционную заливку строк.
-        total — полное число отфильтрованных пакетов (если рисуем не все)."""
+        """Очищает список и запускает порционную заливку строк."""
         page["gen"] += 1
         gen = page["gen"]
         for child in page["list"].get_children():
@@ -474,7 +494,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _fill_batch(self, page, gen):
         if page["gen"] != gen:
-            return False   # список уже пересобрали — порция не нужна
+            return False
         start = page["batch"]
         chunk = page["pkgs"][start:start + BATCH_SIZE]
         for pkg in chunk:
@@ -574,7 +594,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _load_repo_thread(self):
         # 1. Сразу показываем список; фильтр приложений применяем, только
-        #    если база файлов уже на месте. Никаких блокирующих ожиданий.
+        #    если база файлов уже на месте.
         apps, have_files = repo_app_packages()
         GLib.idle_add(self._after_load, "Репозитории", apps, have_files)
 
@@ -582,8 +602,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         if not have_files and PKEXEC and not self._files_db_syncing:
             self._files_db_syncing = True
             self._stage("Скачиваю базу файлов (pacman -Fy), интерфейс "
-                        "работает — фильтр приложений применится автоматически")
-            stream_run([PKEXEC, "pacman", "--color=never", "-Fy"],
+                        "работает — фильтр применится автоматически")
+            stream_run([PKEXEC, PACMAN, "--color=never", "-Fy"],
                        self._stream_cb)
             self._files_db_syncing = False
             if files_db_ready():
@@ -595,14 +615,18 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _sync_failed(self):
         self.set_progress(0.0, visible=False)
-        detail = ""
-        if self._last_op_error:
-            errs = [l.strip() for l in self._last_op_error.splitlines()
-                    if "error:" in l.lower()]
-            if errs:
-                detail = f" Pacman пишет: {' '.join(errs)[-200:]}"
+        text = self._last_op_error or ""
+        errs = [l.strip() for l in text.splitlines()
+                if "error:" in l.lower() or "warning:" in l.lower()]
+        if errs:
+            detail = " Pacman пишет: " + " · ".join(errs)[-250:]
+        elif text.strip():
+            detail = " Вывод pacman: " + text.strip()[-200:]
+        else:
+            detail = ""
         self.set_status("Базу файлов скачать не удалось." + detail +
-                        " Проверьте сеть и повторите «Обновить базы»")
+                        " Проверить вручную: pkexec pacman -Fy. "
+                        "Подробный журнал: " + LOG_PATH)
         return False
 
     def _after_load(self, section, apps, have_files=True):
@@ -668,9 +692,10 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _do_refresh_db(self):
         refresh_db()
-        stream_run([PKEXEC, "pacman", "--color=never", "-Fy"], self._stream_cb)
+        stream_run([PKEXEC, PACMAN, "--color=never", "-Fy"], self._stream_cb)
         self._files_db_syncing = False
         ok = files_db_ready()
+        log("refresh_db", "итог:", "успех" if ok else "НЕУДАЧА")
         if self.selected_section == "Установленные":
             GLib.idle_add(self.load_installed)
         else:
@@ -689,7 +714,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         threading.Thread(target=self._do_upgrade, daemon=True).start()
 
     def _do_upgrade(self):
-        stream_run([PKEXEC, "pacman", "--color=never", "-Syu", "--noconfirm"],
+        stream_run([PKEXEC, PACMAN, "--color=never", "-Syu", "--noconfirm"],
                    self._stream_cb)
         GLib.idle_add(self._after_upgrade)
 
@@ -766,16 +791,17 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                              daemon=True).start()
 
     def _install_stream(self, pkg):
-        stream_run([PKEXEC, "pacman", "--color=never", "-S", "--noconfirm",
+        stream_run([PKEXEC, PACMAN, "--color=never", "-S", "--noconfirm",
                     pkg.name], self._stream_cb)
         GLib.idle_add(self._after_operation, pkg, "Установка")
 
     def _remove_stream(self, pkg):
-        stream_run([PKEXEC, "pacman", "--color=never", "-Rns", "--noconfirm",
+        stream_run([PKEXEC, PACMAN, "--color=never", "-Rns", "--noconfirm",
                     pkg.name], self._stream_cb)
         GLib.idle_add(self._after_operation, pkg, "Удаление")
 
     def _stream_cb(self, code, payload, text=""):
+        self._last_op_error = text   # сохраняем вывод для _sync_failed
         def apply():
             if code == -1:
                 self.set_progress(payload / 100.0, visible=True,
@@ -786,7 +812,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                 self.set_status("Операция прервана: процесс молчал слишком "
                                 "долго (проверьте polkit-агент и сеть)")
             elif code != 0:
-                self._last_op_error = text
                 errs = [l.strip() for l in text.splitlines()
                         if "error:" in l.lower() or "warning:" in l.lower()]
                 msg = " · ".join(errs)[-300:] if errs else text.strip()[-200:]
