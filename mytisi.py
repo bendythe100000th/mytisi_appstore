@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.8 — магазин приложений для Arch Linux (GTK3).
-Только официальные репозитории (pacman через polkit).
-Приложения = пакеты с .desktop-файлами; категории; порционная отрисовка
-списка; живой прогресс-бар через pty; защита от зависших процессов;
-подробный журнал операций в /tmp/mytishchi.log.
-Базы файлов читаются напрямую из /var/lib/pacman/sync/*.files (tar),
-без парсинга внешнего вывода pacman."""
+"""Мытищи 2.0 — браузер пакетов Arch Linux (GTK3).
+Показываются ВСЕ пакеты репозиториев и ВСЕ установленные пакеты,
+без фильтрации по .desktop-файлам. Категории назначаются по описанию
+пакета; всё, что не похоже на приложение с графическим интерфейсом,
+попадает в категорию «Неприложения» (библиотеки, ядра, заголовки,
+консольные утилиты и т.д.).
+Живой прогресс-бар через pty; защита от зависших процессов;
+подробный журнал операций в /tmp/mytishchi.log."""
 
-import fcntl
 import glob
 import os
 import pty
 import re
 import select
 import shutil
+import fcntl
 import struct
 import subprocess
-import tarfile
 import termios
 import threading
 import time
@@ -27,23 +27,23 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.8"
+VERSION = "2.0"
 PKEXEC = shutil.which("pkexec")
 PACMAN = shutil.which("pacman") or "/usr/bin/pacman"
 
 RE_PERCENT = re.compile(r"(\d+)%")
-RE_BREAK = re.compile(r"[\r\n]")
 DESKTOP_DIR = "/usr/share/applications"
 CAT_ALL = "Все приложения"
-STREAM_IDLE_TIMEOUT = 90
-MAX_SHOWN = 400
-BATCH_SIZE = 50
+CAT_NONE = "Неприложения"
+STREAM_IDLE_TIMEOUT = 90   # сек тишины процесса, после которых он считается зависшим
+MAX_SHOWN = 400            # сколько строк реально рисуем (остальное — через фильтры)
+BATCH_SIZE = 50            # строк за один проход главного цикла
 FALLBACK_ICON = "application-x-executable-symbolic"
-SYNC_DIR = "/var/lib/pacman/sync"
 LOG_PATH = "/tmp/mytishchi.log"
 
 
 def log(*parts):
+    """Прикладной журнал — для диагностики проблем с pacman."""
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(time.strftime("[%H:%M:%S] ")
@@ -52,18 +52,25 @@ def log(*parts):
         pass
 
 
+# --------------------------------------------------------------------------- #
+#  Модель пакета
+# --------------------------------------------------------------------------- #
 class Package:
     def __init__(self, name, repo, version, description=""):
         self.name = name
-        self.repo = repo
+        self.repo = repo          # core / extra / multilib / installed
         self.version = version
         self.description = description
         self.installed = False
-        self.category = "Прочее"
+        self.category = CAT_NONE  # по умолчанию — «Неприложения»
         self.icon_name = None
 
 
+# --------------------------------------------------------------------------- #
+#  Запуск команд (LC_ALL=C — стабильный формат вывода независимо от локали)
+# --------------------------------------------------------------------------- #
 def run(cmd, timeout=120):
+    """Быстрый синхронный запуск. Вызывать только из рабочих потоков!"""
     env = dict(os.environ, LC_ALL="C")
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
@@ -82,8 +89,14 @@ def run(cmd, timeout=120):
 
 
 def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
-    """Потоковое выполнение на псевдотерминале (pty) с защитой от зависания.
-    Последние строки вывода уходят в on_output третьим аргументом."""
+    """Потоковое выполнение на псевдотерминале (pty).
+
+    pacman прячет прогресс-бар, когда его вывод — не терминал: из-под pipe
+    он молчал всю загрузку баз, и таймаут тишины убивал его посреди
+    скачивания. pty заставляет pacman рисовать проценты как в терминале —
+    мы их читаем, бар живёт, а таймаут срабатывает только на настоящие
+    зависания. Последние строки вывода уходят в on_output третьим
+    аргументом и записываются в журнал."""
     env = dict(os.environ, LC_ALL="C")
     log("stream", " ".join(cmd))
     try:
@@ -155,6 +168,9 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
         on_output(proc.returncode, "", text)
 
 
+# --------------------------------------------------------------------------- #
+#  pacman: данные о пакетах
+# --------------------------------------------------------------------------- #
 def installed_names():
     code, out = run([PACMAN, "-Qn"])
     if code != 0:
@@ -183,46 +199,86 @@ def is_installed(name):
 
 
 def refresh_db():
+    """Обновление списков пакетов (pacman -Sy). Базы файлов больше не нужны."""
     if PKEXEC:
         return run([PKEXEC, PACMAN, "-Sy"], timeout=900)
     return 128, ""
 
 
-DESKTOP_CAT_MAP = {
-    "Game": "Игры",
-    "Network": "Интернет",
-    "AudioVideo": "Мультимедиа",
-    "Audio": "Мультимедиа",
-    "Video": "Мультимедиа",
-    "Graphics": "Графика",
-    "Office": "Офис",
-    "Development": "Разработка",
-    "Science": "Наука и образование",
-    "Education": "Наука и образование",
-    "Utility": "Утилиты",
-    "Settings": "Настройки",
-    "System": "Система",
-}
-
+# --------------------------------------------------------------------------- #
+#  Категории по описанию пакета
+# --------------------------------------------------------------------------- #
+# Порядок важен: правила проверяются сверху вниз, более специфичные — выше.
 DESC_RULES = [
-    ("Игры", ("game", "игр", "аркад")),
-    ("Интернет", ("browser", "браузер", "mail", "почт", "irc", "chat",
-                  "torrent", "ftp", "messenger", "мессенджер", "web ")),
-    ("Мультимедиа", ("audio", "video", "music", "player", "медиа",
-                     "аудио", "видео", "музык", "плеер")),
-    ("Графика", ("graphics", "image editor", "photo", "рисов", "граф")),
-    ("Офис", ("office", "word", "spreadsheet", "pdf", "офис", "текстов")),
-    ("Разработка", ("ide", "programming", "development", "компилятор",
-                    "разработк", "отладчик")),
-    ("Наука и образование", ("science", "math", "educat", "наук",
-                             "матем", "обучен")),
-    ("Настройки", ("settings", "configuration", "configur", "настрой")),
-    ("Система", ("system monitor", "disk", "монитор", "системн")),
-    ("Утилиты", ("utility", "archive", "manager", "утилит", "архив")),
+    ("Ядра", ("linux-lts", "linux-zen", "linux-rt", "linux-hardened",
+              "kernel modules", "ядро", "kernel")),
+    ("Библиотеки", ("library", "libraries", "shared lib", "runtime lib",
+                    "development files", "header files", "заголовк",
+                    "bindings for")),
+    ("Игры", ("game", "игр", "arcade", "puzzle", "шахмат")),
+    ("Интернет", ("browser", "браузер", "web browser", "mail client",
+                  "почтов", "irc", "chat", "torrent", "ftp", "messenger",
+                  "мессенджер", "download manager", "vpn")),
+    ("Мультимедиа", ("audio player", "video player", "music", "медиа",
+                     "аудио", "видео", "музык", "плеер", "codecs",
+                     "sound editor", "видеоредактор")),
+    ("Графика", ("image editor", "graphics editor", "photo", "рисов",
+                 "графическ", "vector", "raster", "просмотр изображений")),
+    ("Офис", ("office suite", "word processor", "spreadsheet", "pdf",
+              "офис", "текстов", "презентац", "таблиц")),
+    ("Разработка", ("ide", "programming language", "compiler", "debugger",
+                    "version control", "компилятор", "разработк",
+                    "отладчик", "интерпретатор")),
+    ("Наука и образование", ("scientific", "calculator", "educat",
+                             "наук", "матем", "обучен", "обучающ")),
+    ("Настройки", ("settings", "configuration tool", "control center",
+                   "настройк", "конфигурац")),
+    ("Система", ("system monitor", "disk utility", "partition",
+                 "мониторинг системы", "системн", "файловый менеджер",
+                 "archive manager")),
+    ("Утилиты", ("utility", "command line tool", "archiv", "утилит",
+                 "консольная")),
 ]
 
 
+def guess_category(desc):
+    """Категория по описанию пакета. Всё, что не подошло ни под одно
+    правило, — «Неприложения»."""
+    d = (desc or "").lower()
+    if d:
+        for cat, keys in DESC_RULES:
+            if any(k in d for k in keys):
+                return cat
+    return CAT_NONE
+
+
+# --------------------------------------------------------------------------- #
+#  Данные разделов
+# --------------------------------------------------------------------------- #
+def repo_all_packages():
+    """ВСЕ пакеты репозиториев (pacman -Sl). Никакой фильтрации по
+    .desktop-файлам — их наличие больше ни на что не влияет, поэтому
+    базы файлов (pacman -Fy) не нужны вовсе."""
+    allp = []
+    code, out = run([PACMAN, "-Sl"])
+    if code == 0:
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) >= 3:
+                desc = parts[3] if len(parts) > 3 else ""
+                p = Package(parts[1], parts[0], parts[2], desc)
+                p.category = guess_category(desc)
+                allp.append(p)
+    have = installed_names()
+    for p in allp:
+        p.installed = p.name in have
+    log("repo_all_packages", "всего пакетов:", len(allp))
+    return allp
+
+
 def desktop_info(path):
+    """(категория, иконка) из desktop-файла — вызывается только в фоне.
+    Используется как необязательное уточнение для установленных пакетов."""
     cat, icon = None, None
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
@@ -239,8 +295,27 @@ def desktop_info(path):
                     continue
                 if line.startswith("Categories=") and cat is None:
                     for c in line.split("=", 1)[1].strip().split(";"):
-                        if c in DESKTOP_CAT_MAP:
-                            cat = DESKTOP_CAT_MAP[c]
+                        if c == "Game":
+                            cat = "Игры"
+                        elif c == "Network":
+                            cat = "Интернет"
+                        elif c in ("AudioVideo", "Audio", "Video"):
+                            cat = "Мультимедиа"
+                        elif c == "Graphics":
+                            cat = "Графика"
+                        elif c == "Office":
+                            cat = "Офис"
+                        elif c == "Development":
+                            cat = "Разработка"
+                        elif c in ("Science", "Education"):
+                            cat = "Наука и образование"
+                        elif c == "Utility":
+                            cat = "Утилиты"
+                        elif c == "Settings":
+                            cat = "Настройки"
+                        elif c == "System":
+                            cat = "Система"
+                        if cat:
                             break
                 elif line.startswith("Icon=") and icon is None:
                     icon = line.split("=", 1)[1].strip() or None
@@ -251,87 +326,40 @@ def desktop_info(path):
     return cat, icon
 
 
-def guess_category(desc):
-    d = (desc or "").lower()
-    for cat, keys in DESC_RULES:
-        if any(k in d for k in keys):
-            return cat
-    return "Прочее"
-
-
-def files_db_ready():
-    return len(glob.glob(SYNC_DIR + "/*.files")) > 0
-
-
-def repo_app_names():
-    """Имена пакетов репозиториев с .desktop-файлами. None — база не готова."""
-    if not files_db_ready():
-        return None
-    prefix = DESKTOP_DIR + "/"
-    names = set()
-    for db_path in glob.glob(SYNC_DIR + "/*.files"):
-        try:
-            with tarfile.open(db_path, "r:") as tf:
-                for member in tf.getmembers():
-                    if not member.name.endswith("/files"):
-                        continue
-                    dirpart = member.name.rsplit("/", 1)[0]
-                    pkg = dirpart.rsplit("-", 2)[0]
-                    if pkg in names:
-                        continue
-                    f = tf.extractfile(member)
-                    if f is None:
-                        continue
-                    for line in f.read().decode("utf-8",
-                                                errors="ignore").splitlines():
-                        if line.startswith(prefix) and line.endswith(".desktop"):
-                            names.add(pkg)
-                            break
-        except (tarfile.TarError, OSError) as e:
-            log("repo_app_names", os.path.basename(db_path),
-                "-> ошибка чтения базы:", e)
-    log("repo_app_names", "найдено пакетов с .desktop:", len(names))
-    return names
-
-
-def repo_app_packages():
-    allp = {}
-    code, out = run([PACMAN, "-Sl"])
-    if code == 0:
-        for line in out.splitlines():
-            parts = line.split(None, 3)
-            if len(parts) >= 3:
-                desc = parts[3] if len(parts) > 3 else ""
-                p = Package(parts[1], parts[0], parts[2], desc)
-                p.category = guess_category(desc)
-                allp[parts[1]] = p
-    all_pkgs = list(allp.values())
-    app_names = repo_app_names()
-    if app_names is None:
-        log("repo_app_packages", "база файлов недоступна, показываю все пакеты")
-        return all_pkgs, False
-    have = installed_names()
-    for name, p in allp.items():
-        p.installed = name in have
-    apps = [p for n, p in allp.items() if n in app_names]
-    log("repo_app_packages", "всего пакетов:", len(all_pkgs),
-        "приложений:", len(apps))
-    if not apps:
-        log("repo_app_packages", "фильтр приложений пуст, показываю все пакеты")
-        return all_pkgs, False
-    return apps, True
-
-
-def installed_app_packages():
+def installed_all_packages():
+    """ВСЕ установленные пакеты одним вызовом pacman -Qi (он без аргументов
+    выдаёт полную информацию по каждому). Иконки и уточнение категории —
+    из desktop-файлов, одним проходом pacman -Qo."""
     pkgs = {}
-    code, out = run([PACMAN, "-Qn"])
+    code, out = run([PACMAN, "-Qi"], timeout=300)
     if code == 0:
+        info = {}
         for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                p = Package(parts[0], "installed", parts[1])
+            if not line.strip():
+                if info:
+                    name = info.get("Name")
+                    if name:
+                        p = Package(name, "installed",
+                                    info.get("Version", ""),
+                                    info.get("Description", ""))
+                        p.installed = True
+                        p.category = guess_category(p.description)
+                        pkgs[name] = p
+                    info = {}
+                continue
+            if ":" in line:
+                key, _, value = line.partition(":")
+                key = key.strip()
+                if key in ("Name", "Version", "Description"):
+                    info[key] = value.strip()
+        if info:
+            name = info.get("Name")
+            if name and name not in pkgs:
+                p = Package(name, "installed", info.get("Version", ""),
+                            info.get("Description", ""))
                 p.installed = True
-                pkgs[parts[0]] = p
+                p.category = guess_category(p.description)
+                pkgs[name] = p
     files = sorted(glob.glob(os.path.join(DESKTOP_DIR, "*.desktop")))
     if files:
         code, out = run([PACMAN, "-Qo"] + files)
@@ -344,13 +372,18 @@ def installed_app_packages():
                 if name not in pkgs:
                     continue
                 cat, icon = desktop_info(path)
-                if pkgs[name].category == "Прочее" and cat:
-                    pkgs[name].category = cat
                 if pkgs[name].icon_name is None and icon:
                     pkgs[name].icon_name = icon
+                if cat:
+                    # desktop-файл надёжнее эвристики: перезаписываем
+                    pkgs[name].category = cat
+    log("installed_all_packages", "всего установлено:", len(pkgs))
     return list(pkgs.values())
 
 
+# --------------------------------------------------------------------------- #
+#  Иконки: только готовые имена, никаких subprocess в главном потоке
+# --------------------------------------------------------------------------- #
 class IconProvider:
     def __init__(self):
         self.cache = {}
@@ -375,6 +408,9 @@ class IconProvider:
         return image
 
 
+# --------------------------------------------------------------------------- #
+#  Окно
+# --------------------------------------------------------------------------- #
 class MytishchiWindow(Gtk.ApplicationWindow):
     SECTIONS = [
         ("Установленные", "applications-system-symbolic"),
@@ -385,25 +421,25 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Мытищи")
         self.set_default_size(1000, 660)
         self._op_running = False
+        self._db_syncing = False
         self._query = ""
-        self._files_db_syncing = False
         self._last_op_error = ""
         self.icons = IconProvider()
 
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         header.set_title("Мытищи")
-        header.set_subtitle(f"Магазин приложений Arch Linux · v{VERSION}")
+        header.set_subtitle(f"Браузер пакетов Arch Linux · v{VERSION}")
         self.set_titlebar(header)
 
         self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_placeholder_text("Поиск приложений…")
+        self.search_entry.set_placeholder_text("Поиск пакетов…")
         self.search_entry.connect("search-changed", self.on_search_changed)
         header.pack_start(self.search_entry)
 
         btn_refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic",
                                                     Gtk.IconSize.BUTTON)
-        btn_refresh.set_tooltip_text("Обновить базы пакетов")
+        btn_refresh.set_tooltip_text("Обновить списки пакетов (pacman -Sy)")
         btn_refresh.connect("clicked", self.on_refresh_db)
         header.pack_end(btn_refresh)
 
@@ -462,6 +498,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.selected_section = self.section_names[0]
         self.listbox.select_row(self.listbox.get_row_at_index(0))
 
+    # --------------------------------------------------------------- #
     def _make_list_page(self):
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         scroll = Gtk.ScrolledWindow()
@@ -477,6 +514,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
                 "pkgs": [], "gen": 0, "batch": 0, "total": 0}
 
     def _fill_list(self, page, pkgs, total=None):
+        """Очищает список и запускает порционную заливку строк."""
         page["gen"] += 1
         gen = page["gen"]
         for child in page["list"].get_children():
@@ -489,7 +527,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _fill_batch(self, page, gen):
         if page["gen"] != gen:
-            return False
+            return False   # список уже пересобрали — порция не нужна
         start = page["batch"]
         chunk = page["pkgs"][start:start + BATCH_SIZE]
         for pkg in chunk:
@@ -535,6 +573,9 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         row.pkg = pkg
         return row
 
+    # --------------------------------------------------------------- #
+    #  Фильтрация: категория + поиск
+    # --------------------------------------------------------------- #
     def _refresh_view(self, section):
         page = self.views[section]
         pkgs = page.get("all_pkgs", [])
@@ -561,20 +602,23 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
         if len(matched) > MAX_SHOWN:
             self.set_status(f"Показано: {MAX_SHOWN} из {len(matched)} "
-                            f"приложений (уточните поиск или категорию)")
+                            f"пакетов (уточните поиск или категорию)")
         else:
-            self.set_status(f"Показано: {len(matched)} из {len(pkgs)} приложений")
+            self.set_status(f"Показано: {len(matched)} из {len(pkgs)} пакетов")
 
     def on_category_changed(self, combo):
         self._refresh_view(self.selected_section)
 
+    # --------------------------------------------------------------- #
+    #  Загрузка разделов и поиск
+    # --------------------------------------------------------------- #
     def load_installed(self):
         self.set_status("Загружаю установленные…")
         threading.Thread(target=self._load_installed_thread,
                          daemon=True).start()
 
     def _load_installed_thread(self):
-        apps = installed_app_packages()
+        apps = installed_all_packages()
         GLib.idle_add(self._after_load, "Установленные", apps, True)
 
     def load_section(self, section):
@@ -582,38 +626,8 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         threading.Thread(target=self._load_repo_thread, daemon=True).start()
 
     def _load_repo_thread(self):
-        apps, have_files = repo_app_packages()
-        GLib.idle_add(self._after_load, "Репозитории", apps, have_files)
-
-        if not have_files and PKEXEC and not self._files_db_syncing:
-            self._files_db_syncing = True
-            self._stage("Скачиваю базу файлов (pacman -Fy), интерфейс "
-                        "работает — фильтр применится автоматически")
-            stream_run([PKEXEC, PACMAN, "--color=never", "-Fy"],
-                       self._stream_cb)
-            self._files_db_syncing = False
-            if files_db_ready():
-                apps, have_files = repo_app_packages()
-                GLib.idle_add(self._after_load, "Репозитории",
-                              apps, have_files)
-            else:
-                GLib.idle_add(self._sync_failed)
-
-    def _sync_failed(self):
-        self.set_progress(0.0, visible=False)
-        text = self._last_op_error or ""
-        errs = [l.strip() for l in text.splitlines()
-                if "error:" in l.lower() or "warning:" in l.lower()]
-        if errs:
-            detail = " Pacman пишет: " + " · ".join(errs)[-250:]
-        elif text.strip():
-            detail = " Вывод pacman: " + text.strip()[-200:]
-        else:
-            detail = ""
-        self.set_status("Базу файлов скачать не удалось." + detail +
-                        " Проверить вручную: pkexec pacman -Fy. "
-                        "Подробный журнал: " + LOG_PATH)
-        return False
+        apps = repo_all_packages()
+        GLib.idle_add(self._after_load, "Репозитории", apps, True)
 
     def _after_load(self, section, apps, have_files=True):
         if section == "Репозитории" and self._query:
@@ -621,9 +635,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         page = self.views[section]
         page["all_pkgs"] = sorted(apps, key=lambda p: p.name)
         self._refresh_view(section)
-        if not have_files and not self._files_db_syncing:
-            self.set_status("База файлов недоступна — показаны все пакеты. "
-                            "Нажмите «Обновить базы» для pacman -Fy")
         return False
 
     def on_section_selected(self, listbox, row):
@@ -651,14 +662,12 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _do_search(self, query):
         repo = repo_search(query)
-        app_names = repo_app_names()
         have = installed_names()
         results = []
         for name, p in repo.items():
             p.installed = name in have
-            if app_names is None or name in app_names:
-                p.category = guess_category(p.description)
-                results.append(p)
+            p.category = guess_category(p.description)
+            results.append(p)
         results = sorted(results, key=lambda p: p.name)
 
         def apply():
@@ -670,27 +679,21 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         GLib.idle_add(apply)
 
     def on_refresh_db(self, button):
-        if self._op_running or self._files_db_syncing:
+        if self._op_running or self._db_syncing:
             return
-        self._files_db_syncing = True
-        self.set_status("Обновляю базы пакетов (pacman -Sy, затем -Fy)…")
+        self._db_syncing = True
+        self.set_status("Обновляю списки пакетов (pacman -Sy)…")
         threading.Thread(target=self._do_refresh_db, daemon=True).start()
 
     def _do_refresh_db(self):
         refresh_db()
-        stream_run([PKEXEC, PACMAN, "--color=never", "-Fy"], self._stream_cb)
-        self._files_db_syncing = False
-        ok = files_db_ready()
-        log("refresh_db", "итог:", "успех" if ok else "НЕУДАЧА")
+        self._db_syncing = False
         if self.selected_section == "Установленные":
             GLib.idle_add(self.load_installed)
         else:
-            self._stage("Пересчитываю приложения…")
-            apps, have_files = repo_app_packages()
-            GLib.idle_add(self._after_load, self.selected_section,
-                          apps, have_files)
-        if not ok:
-            GLib.idle_add(self._sync_failed)
+            self._stage("Перечитываю пакеты…")
+            apps = repo_all_packages()
+            GLib.idle_add(self._after_load, self.selected_section, apps, True)
 
     def on_upgrade_all(self, button):
         if self._op_running:
@@ -710,6 +713,9 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.load_installed()
         return False
 
+    # --------------------------------------------------------------- #
+    #  Панель деталей
+    # --------------------------------------------------------------- #
     def on_pkg_selected(self, listbox, row):
         if row is None:
             return
@@ -756,6 +762,9 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         box.btn = btn
         return box
 
+    # --------------------------------------------------------------- #
+    #  Установка / удаление
+    # --------------------------------------------------------------- #
     def on_action_clicked(self, button, pkg):
         if self._op_running:
             return
@@ -814,6 +823,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self.load_section(self.selected_section)
         return False
 
+    # --------------------------------------------------------------- #
     def _stage(self, text):
         GLib.idle_add(self.set_status, text)
 
@@ -826,6 +836,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         self.progressbar.set_text(text)
 
 
+# --------------------------------------------------------------------------- #
 class MytishchiApp(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
