@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.2 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.3 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
 Приложения = пакеты с .desktop-файлами; категории; неблокирующее
 скачивание базы файлов pacman -Fy; живой прогресс-бар; защита от
-зависших процессов (select с таймаутом на чтение)."""
+зависших процессов; иконки без запуска subprocess в главном потоке."""
 
 import glob
 import os
@@ -19,7 +19,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 PKEXEC = shutil.which("pkexec")
 
 RE_PERCENT = re.compile(r"(\d+)%")
@@ -27,6 +27,7 @@ RE_BREAK = re.compile(r"[\r\n]")
 DESKTOP_DIR = "/usr/share/applications"
 CAT_ALL = "Все приложения"
 STREAM_IDLE_TIMEOUT = 90   # сек тишины процесса, после которых он считается зависшим
+FALLBACK_ICON = "application-x-executable-symbolic"
 
 
 # --------------------------------------------------------------------------- #
@@ -40,6 +41,7 @@ class Package:
         self.description = description
         self.installed = False
         self.category = "Прочее"
+        self.icon_name = None     # имя иконки из desktop-файла (или путь)
 
 
 # --------------------------------------------------------------------------- #
@@ -89,8 +91,6 @@ def stream_run(cmd, on_output, idle_timeout=STREAM_IDLE_TIMEOUT):
     while True:
         ready, _, _ = select.select([fd], [], [], idle_timeout)
         if not ready:
-            # процесс жив, но молчит слишком долго — завис (нет агента,
-            # потеряна сеть и т.п.). Убиваем и выходим с кодом таймаута.
             timed_out = True
             break
         chunk = fd.read(256)
@@ -185,17 +185,34 @@ DESC_RULES = [
 ]
 
 
-def category_from_desktop(path):
+def desktop_info(path):
+    """(категория, иконка) из desktop-файла — вызывается только в фоне."""
+    cat, icon = None, None
     try:
         with open(path, encoding="utf-8", errors="ignore") as f:
+            in_entry = False
             for line in f:
-                if line.startswith("Categories="):
-                    for cat in line.split("=", 1)[1].strip().split(";"):
-                        if cat in DESKTOP_CAT_MAP:
-                            return DESKTOP_CAT_MAP[cat]
+                line = line.strip()
+                if line == "[Desktop Entry]":
+                    in_entry = True
+                    continue
+                if line.startswith("["):
+                    in_entry = False
+                    continue
+                if not in_entry:
+                    continue
+                if line.startswith("Categories=") and cat is None:
+                    for c in line.split("=", 1)[1].strip().split(";"):
+                        if c in DESKTOP_CAT_MAP:
+                            cat = DESKTOP_CAT_MAP[c]
+                            break
+                elif line.startswith("Icon=") and icon is None:
+                    icon = line.split("=", 1)[1].strip() or None
+                if cat and icon:
+                    break
     except OSError:
         pass
-    return None
+    return cat, icon
 
 
 def guess_category(desc):
@@ -248,6 +265,8 @@ def repo_app_packages():
 
 
 def installed_app_packages():
+    """Установленные приложения: категории и иконки — из desktop-файлов,
+    одним проходом pacman -Qo, без запуска процессов на каждый пакет."""
     pkgs = {}
     code, out = run(["pacman", "-Qn"])
     if code == 0:
@@ -268,15 +287,17 @@ def installed_app_packages():
                 name = owner.split()[0]
                 if name not in pkgs:
                     continue
-                if pkgs[name].category == "Прочее":
-                    cat = category_from_desktop(path)
-                    if cat:
-                        pkgs[name].category = cat
+                cat, icon = desktop_info(path)
+                if pkgs[name].category == "Прочее" and cat:
+                    pkgs[name].category = cat
+                # первый найденный desktop-файл задаёт иконку пакета
+                if pkgs[name].icon_name is None and icon:
+                    pkgs[name].icon_name = icon
     return list(pkgs.values())
 
 
 # --------------------------------------------------------------------------- #
-#  Иконки из desktop-файлов
+#  Иконки: только готовые имена, никаких subprocess в главном потоке
 # --------------------------------------------------------------------------- #
 class IconProvider:
     def __init__(self):
@@ -284,46 +305,22 @@ class IconProvider:
         self.theme = Gtk.IconTheme.get_default()
 
     def get_icon(self, pkg, size=Gtk.IconSize.DND):
-        if pkg.name in self.cache:
-            return self.cache[pkg.name]
-        name = self._desktop_icon_name(pkg)
+        key = (pkg.name, size)
+        if key in self.cache:
+            return self.cache[key]
         image = Gtk.Image()
+        name = pkg.icon_name
         if name:
             if os.path.isabs(name) and os.path.exists(name):
                 image.set_from_file(name)
             elif self.theme.has_icon(name):
                 image.set_from_icon_name(name, size)
             else:
-                image.set_from_icon_name("application-x-executable-symbolic", size)
+                image.set_from_icon_name(FALLBACK_ICON, size)
         else:
-            image.set_from_icon_name("application-x-executable-symbolic", size)
-        self.cache[pkg.name] = image
+            image.set_from_icon_name(FALLBACK_ICON, size)
+        self.cache[key] = image
         return image
-
-    def _desktop_icon_name(self, pkg):
-        if not pkg.installed:
-            return None
-        code, out = run(["pacman", "-Ql", pkg.name])
-        if code != 0:
-            return None
-        desktops = [l.split("  ", 1)[1] for l in out.splitlines()
-                    if l.endswith(".desktop") and "  " in l]
-        for path in desktops[:5]:
-            try:
-                with open(path, encoding="utf-8", errors="ignore") as f:
-                    section = False
-                    for line in f:
-                        line = line.strip()
-                        if line == "[Desktop Entry]":
-                            section = True
-                            continue
-                        if line.startswith("["):
-                            section = False
-                        if section and line.startswith("Icon="):
-                            return line.split("=", 1)[1].strip()
-            except OSError:
-                continue
-        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -548,7 +545,6 @@ class MytishchiWindow(Gtk.ApplicationWindow):
         return False
 
     def _after_load(self, section, apps, have_files=True):
-        # не затираем свежие результаты поиска догрузкой полного списка
         if section == "Репозитории" and self._query:
             return False
         page = self.views[section]
@@ -740,7 +736,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
             self.set_status(f"{action} {pkg.name} завершена")
         else:
             self.set_status(f"{action} {pkg.name}: ошибка, смотрите вывод")
-        self.icons.cache.pop(pkg.name, None)
+        self.icons.cache.clear()
         self.load_installed()
         if self.selected_section != "Установленные":
             self.load_section(self.selected_section)
