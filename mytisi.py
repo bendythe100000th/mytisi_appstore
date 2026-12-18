@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Мытищи 1.3.6 — магазин приложений для Arch Linux (GTK3).
+"""Мытищи 1.3.7 — магазин приложений для Arch Linux (GTK3).
 Только официальные репозитории (pacman через polkit).
 Приложения = пакеты с .desktop-файлами; категории; порционная отрисовка
 списка; живой прогресс-бар через pty; защита от зависших процессов;
-подробный журнал операций в /tmp/mytishchi.log."""
+подробный журнал операций в /tmp/mytishchi.log.
+Файлы баз проверяются по /var/lib/pacman/sync/*.files, приложения
+отбираются через pacman -Fl (не через pacman -F по каталогу)."""
 
 import fcntl
 import glob
@@ -24,7 +26,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Pango
 
 APP_ID = "ru.mytishchi.Store"
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 PKEXEC = shutil.which("pkexec")
 PACMAN = shutil.which("pacman") or "/usr/bin/pacman"
 
@@ -277,22 +279,35 @@ def guess_category(desc):
 
 
 def files_db_ready():
-    return run([PACMAN, "-F", DESKTOP_DIR])[0] == 0
+    """Файлы баз (-Fy) лежат в /var/lib/pacman/sync/<репозиторий>.files.
+    Проверяем их существование — без запуска pacman.
+
+    Раньше проверка вызывала pacman -F /usr/share/applications, но
+    pacman -F ищет только файлы: каталог в базе файлов не значится,
+    запрос всегда возвращал «ничего не найдено» (код 1), и приложение
+    считало базу недоступной, хотя -Fy её успешно скачал."""
+    return len(glob.glob("/var/lib/pacman/sync/*.files")) > 0
 
 
 def repo_app_names():
-    """Имена пакетов репозиториев с .desktop-файлами. None — база не готова."""
-    code, out = run([PACMAN, "-F", DESKTOP_DIR])
+    """Имена пакетов репозиториев с .desktop-файлами. None — база не готова.
+
+    Перечисляем файлы всех пакетов (pacman -Fl) и отбираем .desktop
+    из нужного каталога. Пакеты, у которых в /usr/share/applications
+    нет ни одного .desktop, в магазин не попадают — это библиотеки
+    и консольные утилиты, а не приложения."""
+    if not files_db_ready():
+        return None
+    code, out = run([PACMAN, "-Fl"], timeout=600)
     if code != 0:
         return None
     names = set()
+    prefix = DESKTOP_DIR + "/"
     for line in out.splitlines():
-        if " is owned by " in line:
-            names.add(line.split(" is owned by ")[1].split()[0].split("/")[-1])
-        else:
-            tok = line.split()
-            if tok:
-                names.add(tok[0].split("/")[-1])
+        parts = line.split(None, 2)   # repo pkgname путь
+        if len(parts) == 3 and parts[2].startswith(prefix) \
+                and parts[2].endswith(".desktop"):
+            names.add(parts[1])
     return names
 
 
@@ -494,7 +509,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _fill_batch(self, page, gen):
         if page["gen"] != gen:
-            return False
+            return False   # список уже пересобрали — порция не нужна
         start = page["batch"]
         chunk = page["pkgs"][start:start + BATCH_SIZE]
         for pkg in chunk:
@@ -594,7 +609,7 @@ class MytishchiWindow(Gtk.ApplicationWindow):
 
     def _load_repo_thread(self):
         # 1. Сразу показываем список; фильтр приложений применяем, только
-        #    если база файлов уже на месте.
+        #    если база файлов уже на месте. Никаких блокирующих ожиданий.
         apps, have_files = repo_app_packages()
         GLib.idle_add(self._after_load, "Репозитории", apps, have_files)
 
